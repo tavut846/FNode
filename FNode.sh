@@ -1237,7 +1237,15 @@ caddy_restart_checked() {
     sleep 2
     if systemctl is-active --quiet caddy; then return 0; fi
     echo -e "${red}Caddy 服务未能启动 (systemctl is-active caddy 不是 active)。最近日志:${plain}"
-    journalctl -u caddy -n 30 --no-pager 2>&1 | caddy_mask
+    local jlog bind_port holder
+    jlog=$(journalctl -u caddy -n 30 --no-pager 2>&1 | caddy_mask)
+    echo "$jlog"
+    bind_port=$(echo "$jlog" | grep -o 'listen tcp [^ ]*: bind: address already in use' | tail -1 | sed -E 's/^listen tcp [^ ]*:([0-9]+):.*/\1/')
+    if [[ -n "$bind_port" ]]; then
+        holder=$(caddy_port_conflict "$bind_port")
+        echo -e "${yellow}原因: 端口 ${bind_port} 已被其他程序占用${holder:+ (${holder})}。${plain}"
+        echo -e "${yellow}查看: ss -ltnp | grep ':${bind_port} '    解决: FNode caddy-port 8443 (Caddy 改用 8443，443 留给 FNode / nginx)${plain}"
+    fi
     return 1
 }
 
@@ -1900,9 +1908,13 @@ setup_caddy_reverse_proxy() {
     done
 
     caddy_backup=""
+    keep_port=""
     if [[ -f "/etc/caddy/Caddyfile" ]]; then
         caddy_backup="/etc/caddy/Caddyfile.bak-$(date +%Y%m%d-%H%M%S)"
         cp -f /etc/caddy/Caddyfile "$caddy_backup"
+        # overwriting must not lose a custom https_port (FNode caddy-port 8443): the
+        # new file would fall back to 443 and fight FNode / nginx for it
+        keep_port=$(caddy_current_port "$caddy_backup")
         echo -e "${yellow}检测到已存在 /etc/caddy/Caddyfile 配置文件 (已备份: ${caddy_backup})：${plain}"
         echo -e "1. 覆盖旧配置 (推荐)"
         echo -e "2. 追加新域名到现有配置后"
@@ -1911,7 +1923,8 @@ setup_caddy_reverse_proxy() {
             echo -e "
 ${caddyfile_content}" >> /etc/caddy/Caddyfile
         else
-            echo "${caddyfile_content}" > /etc/caddy/Caddyfile
+            { [[ -n "$keep_port" ]] && caddy_global_block "$keep_port"; echo "${caddyfile_content}"; } > /etc/caddy/Caddyfile
+            [[ -n "$keep_port" ]] && echo -e "${yellow}已保留原来的 Caddy HTTPS 端口: ${keep_port}${plain}"
         fi
     else
         echo "${caddyfile_content}" > /etc/caddy/Caddyfile
@@ -1923,6 +1936,24 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
         if [[ -n "$caddy_backup" ]]; then cp -f "$caddy_backup" /etc/caddy/Caddyfile; else rm -f /etc/caddy/Caddyfile; fi
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
+    fi
+
+    # port check before the restart: if another program (FNode Reality node, nginx, ...)
+    # already holds Caddy's HTTPS port, move Caddy to 8443 instead of failing to bind.
+    # DNS-01 certificates do not need 443, so this is safe for issuing certs.
+    cur_port=$(caddy_current_port /etc/caddy/Caddyfile)
+    cur_port="${cur_port:-443}"
+    port_holder=$(caddy_port_conflict "$cur_port")
+    if [[ -n "${port_holder// /}" ]]; then
+        echo -e "${yellow}端口 ${cur_port} 已被其他程序占用: ${port_holder}。Caddy 无法再监听它。${plain}"
+        if caddy_valid_port 8443 && [[ -z "$(caddy_port_conflict 8443 | tr -d ' ')" ]] && caddy_set_https_port /etc/caddy/Caddyfile 8443 && caddy_validate; then
+            echo -e "${green}已把 Caddy 的 HTTPS 端口改为 8443 (证书用 DNS-01 申请，不受影响；443 继续留给 ${port_holder})。${plain}"
+        else
+            echo -e "${red}无法自动改端口。请先停止占用 ${cur_port} 的程序，或执行: FNode caddy-port 8443${plain}"
+            if [[ -n "$caddy_backup" ]]; then cp -f "$caddy_backup" /etc/caddy/Caddyfile; fi
+            if [[ $# == 0 ]]; then before_show_menu; fi
+            return 1
+        fi
     fi
 
     echo -e "${green}正在启动 Caddy 服务并申请证书...${plain}"
