@@ -1855,10 +1855,10 @@ setup_caddy_reverse_proxy() {
     fi
 
     if [[ -n "$existing_token" ]]; then
-        read -rp "请输入 Cloudflare API Token [直接回车使用已保存的 Token]: " cf_token
+        read -rsp "请输入 Cloudflare API Token (输入不显示) [直接回车使用已保存的 Token]: " cf_token; echo
         cf_token="${cf_token:-$existing_token}"
     else
-        read -rp "请输入 Cloudflare API Token (用于 DNS-01 验证申请证书): " cf_token
+        read -rsp "请输入 Cloudflare API Token (输入不显示，用于 DNS-01 验证申请证书): " cf_token; echo
     fi
 
     if [ -z "$cf_token" ]; then
