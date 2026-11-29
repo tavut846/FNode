@@ -1206,20 +1206,30 @@ caddy_fix_unit() {
     echo -e "${yellow}已从 caddy.service 去掉 --environ。旧日志 (journalctl -u caddy) 可能含有 Cloudflare API Token：请在 Cloudflare 重新生成 Token，并执行 journalctl --rotate && journalctl --vacuum-time=1s 清理。${plain}"
 }
 
-# caddy_read_secret <prompt>: read a secret from the terminal into CADDY_SECRET,
-# showing one * per typed character (backspace works, a pasted newline ends it)
+# caddy_read_secret <prompt>: read a secret from the terminal into CADDY_SECRET.
+# The prompt gets its own line; the input line under it is redrawn on every key
+# (and every pasted character) as first 5 + **** + last 5 characters and the
+# length, so a paste can be checked at a glance. That line is short, so it never
+# wraps on a narrow terminal. Backspace works, Enter (or a pasted newline) ends.
 caddy_read_secret() {
     local c s="" junk
-    printf '%s' "$1" >&2
+    printf '%s\n' "$1" >&2
+    printf '  > ' >&2
     while IFS= read -rsn1 c; do
         if [[ -z "$c" || "$c" == $'\r' ]]; then break; fi
         if [[ "$c" == $'\177' || "$c" == $'\b' ]]; then
-            if [[ -n "$s" ]]; then s="${s%?}"; printf '\b \b' >&2; fi
+            [[ -n "$s" ]] && s="${s%?}"
+        elif [[ "$c" == $'\e' ]]; then
+            read -rsn2 -t 0.05 junk
             continue
+        else
+            s+="$c"
         fi
-        if [[ "$c" == $'\e' ]]; then read -rsn2 -t 0.05 junk; continue; fi
-        s+="$c"
-        printf '*' >&2
+        if [[ -n "$s" ]]; then
+            printf '\r\033[K  > %s (%d)' "$(caddy_mask_token "$s")" "${#s}" >&2
+        else
+            printf '\r\033[K  > ' >&2
+        fi
     done
     printf '\n' >&2
     CADDY_SECRET="$s"
@@ -1911,11 +1921,11 @@ setup_caddy_reverse_proxy() {
     fi
 
     if [[ -n "$existing_token" ]]; then
-        caddy_read_secret "请输入 Cloudflare API Token (输入显示为 *) [直接回车使用已保存的 Token]: "
+        caddy_read_secret "请输入 Cloudflare API Token (显示前5位+****+后5位) [直接回车使用已保存的 Token]:"
         cf_token=$(caddy_clean_token "$CADDY_SECRET")
         cf_token="${cf_token:-$existing_token}"
     else
-        caddy_read_secret "请输入 Cloudflare API Token (输入显示为 *，用于 DNS-01 验证申请证书): "
+        caddy_read_secret "请输入 Cloudflare API Token (显示前5位+****+后5位，用于 DNS-01 验证申请证书):"
         cf_token=$(caddy_clean_token "$CADDY_SECRET")
     fi
     CADDY_SECRET=""
@@ -1930,8 +1940,11 @@ setup_caddy_reverse_proxy() {
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
-    echo -e "${green}Token: $(caddy_mask_token "$cf_token") (长度 ${#cf_token}，格式检查通过)${plain}"
-    [[ "$cf_token" == "$existing_token" ]] && echo -e "${yellow}(使用的是已保存的 Token)${plain}"
+    if [[ "$cf_token" == "$existing_token" ]]; then
+        echo -e "${green}使用已保存的 Token: $(caddy_mask_token "$cf_token") (长度 ${#cf_token}，格式检查通过)${plain}"
+    else
+        echo -e "${green}Token 格式检查通过 (长度 ${#cf_token})。${plain}"
+    fi
 
     if ! caddy_choose_proxy_dest || [ -z "$proxy_dest" ]; then
         echo -e "${red}未能确定反向代理伪装目标网站，配置已中止。${plain}"
