@@ -1206,6 +1206,46 @@ caddy_fix_unit() {
     echo -e "${yellow}已从 caddy.service 去掉 --environ。旧日志 (journalctl -u caddy) 可能含有 Cloudflare API Token：请在 Cloudflare 重新生成 Token，并执行 journalctl --rotate && journalctl --vacuum-time=1s 清理。${plain}"
 }
 
+# caddy_read_secret <prompt>: read a secret from the terminal into CADDY_SECRET,
+# showing one * per typed character (backspace works, a pasted newline ends it)
+caddy_read_secret() {
+    local c s="" junk
+    printf '%s' "$1" >&2
+    while IFS= read -rsn1 c; do
+        if [[ -z "$c" || "$c" == $'\r' ]]; then break; fi
+        if [[ "$c" == $'\177' || "$c" == $'\b' ]]; then
+            if [[ -n "$s" ]]; then s="${s%?}"; printf '\b \b' >&2; fi
+            continue
+        fi
+        if [[ "$c" == $'\e' ]]; then read -rsn2 -t 0.05 junk; continue; fi
+        s+="$c"
+        printf '*' >&2
+    done
+    printf '\n' >&2
+    CADDY_SECRET="$s"
+}
+
+# caddy_clean_token <text>: drop whitespace, CR, quotes, braces and a pasted
+# CLOUDFLARE_API_TOKEN= prefix; a mobile paste often carries such characters
+caddy_clean_token() {
+    local t="$1"
+    t="${t#CLOUDFLARE_API_TOKEN=}"
+    t=$(printf '%s' "$t" | tr -d '[:space:]\r"'"'"'{}')
+    printf '%s' "$t"
+}
+
+# caddy_token_ok <token>: Cloudflare API tokens are 35-50 chars of [A-Za-z0-9_-]
+# (what the Caddy cloudflare module accepts). Explains the problem without
+# printing the token.
+caddy_token_ok() {
+    local t="$1" bad
+    if [[ "$t" =~ ^[A-Za-z0-9_-]{35,50}$ ]]; then return 0; fi
+    bad=$(printf '%s' "$t" | tr -d 'A-Za-z0-9_-' | wc -c)
+    echo -e "${red}Token 格式不对: 长度 ${#t} (应为 40 左右)，非法字符 ${bad} 个。${plain}" >&2
+    echo -e "${yellow}请在 Cloudflare 复制完整的 API Token (不是 Global API Key，不要带引号/空格/花括号)。${plain}" >&2
+    return 1
+}
+
 # caddy_validate: caddy validate on /etc/caddy/Caddyfile with the saved token in
 # the environment; prints Caddy's (masked) error on failure
 caddy_validate() {
@@ -1838,6 +1878,14 @@ setup_caddy_reverse_proxy() {
     valid_domains=()
     for d in "${domain_list[@]}"; do
         clean_d=$(echo "$d" | tr -d '"' | tr -d "'" | xargs)
+        # accept a pasted URL or host:port, keep the bare host: the HTTPS port is
+        # the global https_port (FNode caddy-port), a port in the site address
+        # would make Caddy serve a different port than the certificate setup expects
+        clean_d="${clean_d#http://}"; clean_d="${clean_d#https://}"; clean_d="${clean_d%%/*}"
+        if [[ "$clean_d" == *:* ]]; then
+            echo -e "${yellow}域名 ${clean_d} 带端口，已去掉端口，只用 ${clean_d%%:*} (HTTPS 端口请用菜单 20 / FNode caddy-port 设置)。${plain}"
+            clean_d="${clean_d%%:*}"
+        fi
         if [[ -n "$clean_d" ]]; then
             valid_domains+=("$clean_d")
         fi
@@ -1855,17 +1903,26 @@ setup_caddy_reverse_proxy() {
     fi
 
     if [[ -n "$existing_token" ]]; then
-        read -rsp "请输入 Cloudflare API Token (输入不显示) [直接回车使用已保存的 Token]: " cf_token; echo
+        caddy_read_secret "请输入 Cloudflare API Token (输入显示为 *) [直接回车使用已保存的 Token]: "
+        cf_token=$(caddy_clean_token "$CADDY_SECRET")
         cf_token="${cf_token:-$existing_token}"
     else
-        read -rsp "请输入 Cloudflare API Token (输入不显示，用于 DNS-01 验证申请证书): " cf_token; echo
+        caddy_read_secret "请输入 Cloudflare API Token (输入显示为 *，用于 DNS-01 验证申请证书): "
+        cf_token=$(caddy_clean_token "$CADDY_SECRET")
     fi
+    CADDY_SECRET=""
 
     if [ -z "$cf_token" ]; then
         echo -e "${red}Cloudflare API Token 不能为空！${plain}"
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
+    if ! caddy_token_ok "$cf_token"; then
+        echo -e "${red}配置已中止，没有改动任何文件。${plain}"
+        if [[ $# == 0 ]]; then before_show_menu; fi
+        return 1
+    fi
+    echo -e "${green}Token 格式检查通过 (长度 ${#cf_token})。${plain}"
 
     if ! caddy_choose_proxy_dest || [ -z "$proxy_dest" ]; then
         echo -e "${red}未能确定反向代理伪装目标网站，配置已中止。${plain}"
@@ -1877,6 +1934,12 @@ setup_caddy_reverse_proxy() {
     target_host=$(echo "$proxy_dest" | sed -e 's|^[^/]*//||' -e 's|/.*$||')
 
     mkdir -p /etc/caddy
+    env_backup=""
+    if [[ -f /etc/caddy/caddy.env ]]; then
+        env_backup=$(mktemp /etc/caddy/.caddy.env.XXXXXX)
+        cp -f /etc/caddy/caddy.env "$env_backup"
+        chmod 600 "$env_backup"
+    fi
     echo "CLOUDFLARE_API_TOKEN=${cf_token}" > /etc/caddy/caddy.env
     chmod 600 /etc/caddy/caddy.env
 
@@ -1934,6 +1997,8 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
     if ! caddy_validate; then
         echo -e "${red}Caddyfile 校验失败 (caddy validate)，已恢复原配置，未启动 Caddy。${plain}"
         if [[ -n "$caddy_backup" ]]; then cp -f "$caddy_backup" /etc/caddy/Caddyfile; else rm -f /etc/caddy/Caddyfile; fi
+        # the previous saved token comes back too (it was overwritten above)
+        if [[ -n "$env_backup" ]]; then mv -f "$env_backup" /etc/caddy/caddy.env; else rm -f /etc/caddy/caddy.env; fi
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
@@ -1951,6 +2016,7 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
         else
             echo -e "${red}无法自动改端口。请先停止占用 ${cur_port} 的程序，或执行: FNode caddy-port 8443${plain}"
             if [[ -n "$caddy_backup" ]]; then cp -f "$caddy_backup" /etc/caddy/Caddyfile; fi
+            [[ -n "$env_backup" ]] && rm -f "$env_backup"
             if [[ $# == 0 ]]; then before_show_menu; fi
             return 1
         fi
@@ -1958,11 +2024,13 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
 
     echo -e "${green}正在启动 Caddy 服务并申请证书...${plain}"
     if ! caddy_restart_checked; then
+        [[ -n "$env_backup" ]] && rm -f "$env_backup"
         echo -e "${red}Caddy 启动失败，配置未完成。Caddyfile: /etc/caddy/Caddyfile${caddy_backup:+ (旧配置备份: ${caddy_backup})}${plain}"
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
 
+    [[ -n "$env_backup" ]] && rm -f "$env_backup"
     echo -e "${green}========================================${plain}"
     echo -e "${green}Caddy 多域名反向代理已成功配置！${plain}"
     echo -e "已配置域名列表:"
