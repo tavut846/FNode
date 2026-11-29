@@ -1234,6 +1234,14 @@ caddy_clean_token() {
     printf '%s' "$t"
 }
 
+# caddy_mask_token <token>: first 5 + **** + last 5 characters, so the person can
+# check what was entered; a token of 12 characters or fewer is shown as stars only
+caddy_mask_token() {
+    local t="$1"
+    if (( ${#t} <= 12 )); then printf '%s' "$(printf '%*s' "${#t}" '' | tr ' ' '*')"; return 0; fi
+    printf '%s****%s' "${t:0:5}" "${t: -5}"
+}
+
 # caddy_token_ok <token>: Cloudflare API tokens are 35-50 chars of [A-Za-z0-9_-]
 # (what the Caddy cloudflare module accepts). Explains the problem without
 # printing the token.
@@ -1922,7 +1930,8 @@ setup_caddy_reverse_proxy() {
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
-    echo -e "${green}Token 格式检查通过 (长度 ${#cf_token})。${plain}"
+    echo -e "${green}Token: $(caddy_mask_token "$cf_token") (长度 ${#cf_token}，格式检查通过)${plain}"
+    [[ "$cf_token" == "$existing_token" ]] && echo -e "${yellow}(使用的是已保存的 Token)${plain}"
 
     if ! caddy_choose_proxy_dest || [ -z "$proxy_dest" ]; then
         echo -e "${red}未能确定反向代理伪装目标网站，配置已中止。${plain}"
