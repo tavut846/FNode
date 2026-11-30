@@ -1608,9 +1608,9 @@ caddy_choose_proxy_dest() {
     fi
 
     echo -e "请选择反向代理伪装目标网站:"
-    echo -e "  1) simulate-news  (${CADDY_PROXY_NEWS}，旧站)"
-    echo -e "  2) simulate-hub   (${CADDY_PROXY_HUB}，新站)"
-    echo -e "  3) 自定义 (手动输入网址)"
+    echo -e "  1) simulate-news  (${CADDY_PROXY_NEWS})"
+    echo -e "  2) simulate-hub   (${CADDY_PROXY_HUB})"
+    echo -e "  3) 自定义"
     echo -e "  直接回车 = 在 simulate-news / simulate-hub 中随机选一个"
     while true; do
         if ! read -rp "请选择 [1/2/3，直接回车 = 在 news / hub 中随机]: " choice; then choice=""; fi
