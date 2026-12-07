@@ -383,6 +383,6 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
 
-replace github.com/sagernet/sing-box => github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.1
+replace github.com/sagernet/sing-box => github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.2
 
 // replace github.com/xtls/xray-core v1.251202.0 => github.com/wyx2685/xray-core v0.0.0-20251202200223-63db1dc9e9e2

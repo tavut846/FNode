@@ -87,16 +87,12 @@ func waitPort(t *testing.T, addr string) {
 // network_settings object, in every upload mode, over plain HTTP and TLS (h2).
 //
 // It needs the Xray binary: set XRAY_BIN to a built xray (the module cache has
-// github.com/xtls/xray-core, `go build github.com/xtls/xray-core/main`), and
-// run against a sing-box core that carries the XHTTP transport (FNode-sing);
+// github.com/xtls/xray-core, `go build github.com/xtls/xray-core/main`);
 // otherwise the test is skipped.
 func TestXHTTP_XrayClientInterop(t *testing.T) {
 	xray := os.Getenv("XRAY_BIN")
 	if xray == "" {
 		t.Skip("XRAY_BIN not set")
-	}
-	if _, err := xhttpTransportOptions(nil); err != nil {
-		t.Skipf("sing-box core without XHTTP: %v", err)
 	}
 
 	echo, err := net.Listen("tcp", "127.0.0.1:0")

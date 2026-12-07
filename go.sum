@@ -1934,8 +1934,8 @@ github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc h1:24heQPtnFR+y
 github.com/tailscale/peercred v0.0.0-20250107143737-35a0c7bd7edc/go.mod h1:f93CXfllFsO9ZQVq+Zocb1Gp4G5Fz0b0rXHLOzt/Djc=
 github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976 h1:UBPHPtv8+nEAy2PD8RyAhOYvau1ek0HDJqLS/Pysi14=
 github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976/go.mod h1:agQPE6y6ldqCOui2gkIh7ZMztTkIQKH049tv8siLuNQ=
-github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.1 h1:U0fU6PNTQh5o9HNKhBXNJjDgpFsIDgZ7k7cFQeGCRiQ=
-github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.1/go.mod h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng=
+github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.2 h1:jPSNjPds/uUJF3zgNvVB/Se80WFPGw4UuVZt+auERc8=
+github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.2/go.mod h1:ZammbTArdjjUecHmXdXatOHMWI4lZNgKh/i+yvY+rng=
 github.com/tc-hib/winres v0.2.1 h1:YDE0FiP0VmtRaDn7+aaChp1KiF4owBiJa5l964l5ujA=
 github.com/tc-hib/winres v0.2.1/go.mod h1:C/JaNhH3KBvhNKVbvdlDWkbMDO9H4fKKDaN7/07SSuk=
 github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common v1.3.24/go.mod h1:r5r4xbfxSaeR04b166HGsBa/R4U3SueirEUpXGuw+Q0=
