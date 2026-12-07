@@ -52,13 +52,6 @@ type HttpupgradeNetworkConfig struct {
 	Host string `json:"host"`
 }
 
-type XhttpNetworkConfig struct {
-	Path  string          `json:"path"`
-	Host  string          `json:"host"`
-	Mode  string          `json:"mode"`
-	Extra json.RawMessage `json:"extra"`
-}
-
 func (b *Sing) getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
 	return b.buildInboundOptions(tag, info, c, false)
 }
@@ -266,18 +259,11 @@ func (b *Sing) buildInboundOptions(tag string, info *panel.NodeInfo, c *conf.Opt
 				Path: network.Path,
 				Host: network.Host,
 			}
-		case "xhttp":
-			network := XhttpNetworkConfig{}
-			if len(n.NetworkSettings) != 0 {
-				err := json.Unmarshal(n.NetworkSettings, &network)
-				if err != nil {
-					return option.Inbound{}, fmt.Errorf("decode NetworkSettings error: %s", err)
-				}
-			}
-			t.Type = "httpupgrade"
-			t.HTTPUpgradeOptions = option.V2RayHTTPUpgradeOptions{
-				Path: network.Path,
-				Host: network.Host,
+		case "xhttp", "splithttp":
+			var err error
+			t, err = xhttpTransportOptions(n.NetworkSettings)
+			if err != nil {
+				return option.Inbound{}, err
 			}
 		}
 		if info.Type == "vless" {
@@ -392,18 +378,11 @@ func (b *Sing) buildInboundOptions(tag string, info *panel.NodeInfo, c *conf.Opt
 				Path: network.Path,
 				Host: network.Host,
 			}
-		case "xhttp":
-			network := XhttpNetworkConfig{}
-			if len(n.NetworkSettings) != 0 {
-				err := json.Unmarshal(n.NetworkSettings, &network)
-				if err != nil {
-					return option.Inbound{}, fmt.Errorf("decode NetworkSettings error: %s", err)
-				}
-			}
-			t.Type = "httpupgrade"
-			t.HTTPUpgradeOptions = option.V2RayHTTPUpgradeOptions{
-				Path: network.Path,
-				Host: network.Host,
+		case "xhttp", "splithttp":
+			var err error
+			t, err = xhttpTransportOptions(n.NetworkSettings)
+			if err != nil {
+				return option.Inbound{}, err
 			}
 		default:
 			t.Type = ""

@@ -31,9 +31,9 @@ FNode synchronizes configuration and users from the panel for the following node
 | Node Type | Protocol | Transports & Features |
 | :--- | :--- | :--- |
 | `"shadowsocks"` | Shadowsocks | AEAD Ciphers, Shadowsocks 2022 (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`), TCP Fast Open, Multiplex. |
-| `"vmess"` | VMess | Transports: `tcp` (HTTP headers), `ws` (WebSocket with early data), `grpc`, `httpupgrade`, `xhttp`. TLS / self-signed TLS. |
-| `"vless"` | VLESS | Transports: `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp`. Security: Standard TLS and **VLESS-Reality** (dest fallback, short IDs, server names). |
-| `"trojan"` | Trojan | Transports: `tcp`, `ws`, `grpc`, `httpupgrade`, `xhttp`. Multiplex, Fallback & ALPN-based fallback routing (`FallBackConfigs`). |
+| `"vmess"` | VMess | Transports: `tcp` (HTTP headers), `ws` (WebSocket with early data), `grpc`, `httpupgrade`. TLS / self-signed TLS. `xhttp` is rejected with an error (see vless). |
+| `"vless"` | VLESS | Transports: `tcp`, `ws`, `grpc`, `httpupgrade`. `xhttp` is rejected with an error until the sing-box fork tag in `go.mod` carries the XHTTP transport (docs/PROJECT_GUIDE.md, "XHTTP"). Security: Standard TLS and **VLESS-Reality** (dest fallback, short IDs, server names). |
+| `"trojan"` | Trojan | Transports: `tcp`, `ws`, `grpc`, `httpupgrade`. `xhttp` is rejected with an error (see vless). Multiplex, Fallback & ALPN-based fallback routing (`FallBackConfigs`). |
 | `"tuic"` | TUIC v5 | QUIC / HTTP/3 transport, Congestion Control (`bbr`, `cubic`), Zero-RTT handshakes (`ZeroRTTHandshake`). |
 | `"anytls"` | AnyTLS | Direct TLS tunneling with customizable padding scheme (`PaddingScheme`) and dynamic per-user authentication. |
 | `"hysteria"` | Hysteria 1 | QUIC / UDP-based protocol, bandwidth rate control (`UpMbps`, `DownMbps`), port hopping, obfuscation (`Obfs`). |
