@@ -105,7 +105,7 @@ jobs:
             if [[ "$VERSION" =~ -pre- ]] || [[ "$VERSION" =~ - ]]; then
               IS_PRERELEASE="true"
               IS_LATEST="false"
-              RELEASE_TITLE="FNode $TAG_NAME (Pre-release)"
+              RELEASE_TITLE="FNode $TAG_NAME"
             else
               IS_PRERELEASE="false"
               IS_LATEST="true"
@@ -117,7 +117,7 @@ jobs:
             if [[ "$VERSION" =~ -pre- ]] || [[ "$VERSION" =~ - ]]; then
               IS_PRERELEASE="true"
               IS_LATEST="false"
-              RELEASE_TITLE="FNode $TAG_NAME (Pre-release)"
+              RELEASE_TITLE="FNode $TAG_NAME"
             else
               IS_PRERELEASE="false"
               IS_LATEST="true"
@@ -136,14 +136,14 @@ jobs:
             VERSION="$TAG_NAME"
             IS_PRERELEASE="true"
             IS_LATEST="false"
-            RELEASE_TITLE="FNode $TAG_NAME (Pre-release)"
+            RELEASE_TITLE="FNode $TAG_NAME"
           else
             # Default / PR / other branches
             TAG_NAME="${UPGRADED_VERSION}-pre-${PRE_N}"
             VERSION="$TAG_NAME"
             IS_PRERELEASE="true"
             IS_LATEST="false"
-            RELEASE_TITLE="FNode $TAG_NAME (Pre-release)"
+            RELEASE_TITLE="FNode $TAG_NAME"
           fi
 
           echo "Calculated metadata:"
