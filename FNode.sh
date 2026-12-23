@@ -108,6 +108,10 @@ before_show_menu() {
     show_menu
 }
 
+# Version of this script (not of the FNode program): the release date, plus .2, .3
+# for more releases on the same day. Raise it with every change that is pushed.
+FNODE_SCRIPT_VERSION="2026.12.23"
+
 # Branch of tavut846/FNode that holds these scripts (script files live at the branch root)
 FNODE_BRANCH="${FNODE_BRANCH:-FNode-script}"
 FNODE_RAW="${FNODE_RAW:-https://raw.githubusercontent.com/tavut846/FNode/${FNODE_BRANCH}}"
@@ -487,17 +491,46 @@ install_bbr() {
     bash <(curl -L -s https://github.com/ylx2016/Linux-NetSpeed/raw/master/tcpx.sh)
 }
 
-update_shell() {
-    wget -O /usr/bin/FNode -N --no-check-certificate "https://raw.githubusercontent.com/tavut846/FNode/${FNODE_BRANCH}/FNode.sh"
-    if [[ $? != 0 ]]; then
-        echo ""
-        echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
-        before_show_menu
-    else
-        chmod +x /usr/bin/FNode
-        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
-    fi
+# ---- script version helpers (tested by conf/script_version_test.go) ----
+
+# script_version_of <file>: the FNODE_SCRIPT_VERSION written in an FNode.sh, or
+# "未知" for one from before the script had a version
+script_version_of() {
+    local v
+    v=$(sed -n 's/^FNODE_SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1)
+    echo "${v:-未知}"
 }
+
+# update_shell: download the newest script next to the installed one, check it and
+# only then swap it in, so a failed download never damages the installed script
+update_shell() {
+    local target=/usr/bin/FNode tmp new
+    tmp=$(mktemp "${target}.XXXXXX") || return 1
+    if ! { curl -fsSL -o "$tmp" "${FNODE_RAW}/FNode.sh" || wget -q -O "$tmp" "${FNODE_RAW}/FNode.sh"; } ||
+        [[ "$(head -c 2 "$tmp")" != "#!" ]] || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        echo ""
+        echo -e "${red}下载脚本失败，现有脚本没有改动，请检查本机能否连接 Github${plain}"
+        if [[ $# == 0 ]]; then before_show_menu; fi
+        return 1
+    fi
+    new=$(script_version_of "$tmp")
+    if cmp -s "$tmp" "$target"; then
+        rm -f "$tmp"
+        echo -e "${green}脚本已是最新版本: ${new}${plain}"
+        exit 0
+    fi
+    if ! { chmod 755 "$tmp" && mv -f "$tmp" "$target"; }; then
+        rm -f "$tmp"
+        echo -e "${red}无法写入 ${target}，现有脚本没有改动${plain}"
+        if [[ $# == 0 ]]; then before_show_menu; fi
+        return 1
+    fi
+    echo -e "${green}升级脚本成功: ${FNODE_SCRIPT_VERSION} → ${new}，请重新运行脚本${plain}"
+    exit 0
+}
+
+# ---- end script version helpers ----
 
 # 0: running, 1: not running, 2: not installed
 check_status() {
@@ -1252,14 +1285,20 @@ caddy_mask_token() {
     printf '%s****%s' "${t:0:5}" "${t: -5}"
 }
 
-# caddy_token_ok <token>: Cloudflare API tokens are 35-50 chars of [A-Za-z0-9_-]
-# (what the Caddy cloudflare module accepts). Explains the problem without
-# printing the token.
+# caddy_token_legacy <token>: the old format, 35-50 chars of [A-Za-z0-9_-], which
+# every version of the Caddy cloudflare module accepts
+caddy_token_legacy() {
+    [[ "$1" =~ ^[A-Za-z0-9_-]{35,50}$ ]]
+}
+
+# caddy_token_ok <token>: the old format, or Cloudflare's new one (cfut_ user /
+# cfat_ account token, 40 chars and a checksum: 53 in all). Same rules as the
+# Caddy cloudflare module v0.2.4+. Explains the problem without printing the token.
 caddy_token_ok() {
     local t="$1" bad
-    if [[ "$t" =~ ^[A-Za-z0-9_-]{35,50}$ ]]; then return 0; fi
+    if caddy_token_legacy "$t" || [[ "$t" =~ ^cf(ut|at)_[A-Za-z0-9_-]{32,256}$ ]]; then return 0; fi
     bad=$(printf '%s' "$t" | tr -d 'A-Za-z0-9_-' | wc -c)
-    echo -e "${red}Token 格式不对: 长度 ${#t} (应为 40 左右)，非法字符 ${bad} 个。${plain}" >&2
+    echo -e "${red}Token 格式不对: 长度 ${#t} (旧格式约 40 位；新格式以 cfut_ 或 cfat_ 开头，约 53 位)，非法字符 ${bad} 个。${plain}" >&2
     echo -e "${yellow}请在 Cloudflare 复制完整的 API Token (不是 Global API Key，不要带引号/空格/花括号)。${plain}" >&2
     return 1
 }
@@ -1321,6 +1360,46 @@ caddy_ensure() {
     fi
     install_caddy || return 1
     caddy_has_cf caddy
+}
+
+# caddy_rejects_new_token [binary]: true when its cloudflare module is older than
+# v0.2.4 and refuses cfut_/cfat_ tokens. Asks Caddy itself, with a made-up token
+# (nothing is sent to Cloudflare); any other error does not count as a refusal.
+caddy_rejects_new_token() {
+    local bin="${1:-caddy}" d out
+    d=$(mktemp -d /tmp/caddy-probe.XXXXXX) || return 1
+    printf '%s' '{"apps":{"tls":{"automation":{"policies":[{"subjects":["example.com"],"issuers":[{"module":"acme","challenges":{"dns":{"provider":{"name":"cloudflare","api_token":"cfut_000000000000000000000000000000000000000000000000"}}}}]}]}}}}' > "$d/probe.json"
+    out=$(XDG_DATA_HOME="$d" XDG_CONFIG_HOME="$d" "$bin" validate --config "$d/probe.json" 2>&1)
+    rm -rf "$d"
+    [[ "$out" == *"appears invalid"* ]]
+}
+
+# caddy_is_active: the caddy service is running
+caddy_is_active() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        service caddy status >/dev/null 2>&1
+    else
+        systemctl is-active --quiet caddy
+    fi
+}
+
+# caddy_ensure_token_support <token>: a new-format token needs a Caddy whose
+# cloudflare module knows it; an older build is replaced. A Caddy that was running
+# is started again with its current config, so a later abort leaves no outage.
+caddy_ensure_token_support() {
+    caddy_token_legacy "$1" && return 0
+    caddy_rejects_new_token caddy || return 0
+    echo -e "${yellow}已安装的 Caddy 的 Cloudflare 模块太旧 (低于 v0.2.4)，不支持 cfut_/cfat_ 新格式 Token，正在更新 Caddy...${plain}"
+    local was_active=""
+    caddy_is_active && was_active=1
+    install_caddy || return 1
+    if [[ -n "$was_active" ]]; then
+        caddy_restart_checked || return 1
+    fi
+    if caddy_rejects_new_token caddy; then
+        echo -e "${red}更新后的 Caddy ($(command -v caddy)) 仍不支持新格式 Token。请检查 CADDY_CF_BIN / CADDY_CF_URL 是否为旧版本，或 PATH 中是否有另一个 caddy。${plain}"
+        return 1
+    fi
 }
 
 # 安装 Caddy (集成 Cloudflare DNS 模块)
@@ -1948,6 +2027,13 @@ setup_caddy_reverse_proxy() {
 
     if ! caddy_choose_proxy_dest || [ -z "$proxy_dest" ]; then
         echo -e "${red}未能确定反向代理伪装目标网站，配置已中止。${plain}"
+        if [[ $# == 0 ]]; then before_show_menu; fi
+        return 1
+    fi
+
+    # asked last, right before writing: it may replace the Caddy binary
+    if ! caddy_ensure_token_support "$cf_token"; then
+        echo -e "${red}Caddy 更新失败，配置已中止，Caddyfile 和已保存的 Token 没有改动。${plain}"
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
     fi
@@ -2794,6 +2880,8 @@ show_usage() {
     echo "FNode ignore-panel-outbounds on|off|status - 落地机自救: 忽略面板同步的自定义出站 (改 config.json 并重启)"
     echo "FNode sni-split [on|off|status] - 443 SNI 分流 (nginx stream): AnyTLS 公网 443→本机 8444，网站(Caddy 8443)/Reality 共用 443 (--sni 域名 --anytls-port 8444 --reality 8445 --yes)"
     echo "FNode version      - 查看 FNode 版本"
+    echo "FNode script-version - 查看管理脚本版本"
+    echo "FNode update_shell - 升级管理脚本"
     echo "------------------------------------------"
 }
 
@@ -2805,6 +2893,7 @@ show_menu() {
     echo -e "
   ${green}FNode 后端管理脚本，${plain}${red}不适用于docker${plain}
   ${green}当前 FNode 版本: ${plain}${red}${fnode_version}${plain}
+  ${green}管理脚本版本: ${plain}${red}${FNODE_SCRIPT_VERSION}${plain}
 --- https://github.com/tavut846/FNode ---
   ${green}0.${plain} 修改配置
   ${green}1.${plain} 安装 FNode
@@ -2902,7 +2991,8 @@ if [[ $# > 0 ]]; then
         "sni-split"|"sni_split") sni_split 0 "${@:2}" || exit 1 ;;
         "install_caddy") install_caddy 0 || exit 1 ;;
         "porthop"|"port_hop"|"mport") setup_hy2_port_hopping ;;
-        "update_shell") update_shell ;;
+        "script-version"|"script_version") echo "${FNODE_SCRIPT_VERSION}" ;;
+        "update_shell") update_shell 0 || exit 1 ;;
         *) show_usage
     esac
 else

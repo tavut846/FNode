@@ -1112,6 +1112,7 @@ EOF
     echo "FNode config show  - 查看生效配置与出站来源 (--node 标签 --summary)"
     echo "FNode config status - 查看面板地址、令牌(部分)与节点标签"
     echo "FNode version      - 查看 FNode 版本"
+    echo "FNode script-version - 查看管理脚本版本"
     echo "------------------------------------------"
     if [[ "$noninteractive" == true ]]; then
         start_service
