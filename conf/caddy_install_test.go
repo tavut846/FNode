@@ -29,6 +29,7 @@ func caddyInstallScript(t *testing.T, dir, extra string) string {
 	d := filepath.ToSlash(dir)
 	helpers = strings.ReplaceAll(helpers, "/etc/caddy", d+"/caddy")
 	helpers = strings.ReplaceAll(helpers, "/etc/systemd/system", d+"/systemd")
+	helpers = strings.ReplaceAll(helpers, "/etc/init.d", d+"/init.d")
 	return "green=''; red=''; yellow=''; plain=''; release=debian\nPATH=\"$(cygpath -u '" + d + "/bin' 2>/dev/null || echo '" + d + "/bin'):$PATH\"\n" + helpers + "\n" + extra
 }
 

@@ -29,7 +29,7 @@ func TestScriptVersion_ShownInMenuAndCommand(t *testing.T) {
 		t.Fatal("menu or command dispatch not found")
 	}
 	vars := "green=''; red=''; yellow=''; plain=''\nFNODE_SCRIPT_VERSION=\"" + version + "\"\nshow_status() { :; }\n"
-	out, _ := bashRun(t, vars+src[a:b]+"\nshow_menu", nil, "24\n")
+	out, _ := bashRun(t, vars+src[a:b]+"\nshow_menu", nil, "25\n")
 	if !strings.Contains(out, "管理脚本版本: "+version) {
 		t.Errorf("menu does not show the script version: %q", out)
 	}

@@ -159,6 +159,14 @@ type Hysteria2Config struct {
 	// used only when the panel's up_mbps is 0; 0 or -1 = no cap; a positive
 	// value also lowers a larger panel up_mbps.
 	MaxBrutalMbps *int `json:"MaxBrutalMbps,omitempty"`
+	// PortHopping is the client-facing UDP hop range of this node, e.g.
+	// "10000-20000" (the panel's `port` column; Xboard never sends it to the
+	// node). When set, FNode checks the host for a NAT rule redirecting that
+	// range to the node's server_port and adds one if it is missing.
+	PortHopping string `json:"PortHopping,omitempty"`
+	// PortHoppingNoNAT only checks and logs a missing redirect instead of
+	// adding it (for hosts where the firewall is managed elsewhere).
+	PortHoppingNoNAT bool `json:"PortHoppingNoNAT,omitempty"`
 }
 
 type SingNtpConfig struct {

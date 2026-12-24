@@ -13,8 +13,9 @@ const (
 	proxyHub  = "https://simulate-hub.316293.xyz"
 )
 
-// proxyHelpers returns the camouflage-site menu helpers of FNode.sh, with the
-// colour variables emptied, ready to be followed by a test snippet.
+// proxyHelpers returns the Sim Page and camouflage-site menu helpers of FNode.sh,
+// with the colour variables emptied and /etc/FNode moved to an empty folder (so
+// Sim Page is not connected), ready to be followed by a test snippet.
 func proxyHelpers(t *testing.T) string {
 	t.Helper()
 	raw, err := readScript(t, "FNode.sh")
@@ -23,12 +24,13 @@ func proxyHelpers(t *testing.T) string {
 	}
 	src := string(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
 	const endMarker = "# ---- end caddy proxy target helpers ----"
-	a := strings.Index(src, "# ---- caddy proxy target helpers")
+	a := strings.Index(src, "# ---- sim page helpers")
 	b := strings.Index(src, endMarker)
 	if a < 0 || b < a {
 		t.Fatal("caddy proxy target helpers not found in FNode.sh")
 	}
-	return "green=''; red=''; yellow=''; plain=''\n" + src[a:b+len(endMarker)] + "\n"
+	helpers := strings.ReplaceAll(src[a:b+len(endMarker)], "/etc/FNode", filepath.ToSlash(t.TempDir())+"/FNode")
+	return "green=''; red=''; yellow=''; plain=''\n" + helpers + "\n"
 }
 
 // runChoose feeds stdin to caddy_choose_proxy_dest and returns proxy_dest, the
@@ -182,8 +184,9 @@ func TestCaddyWizard_ProxyTargetInCaddyfile(t *testing.T) {
 	run := func(t *testing.T, stdin string, env []string) (caddyfile, out string, rc int) {
 		t.Helper()
 		dir := t.TempDir()
-		script := "release=debian\nbefore_show_menu() { :; }\ncaddy_ensure() { return 0; }\ncaddy_validate() { return 0; }\ncaddy_restart_checked() { return 0; }\n" +
-			proxyHelpers(t) + wizard + "\nsetup_caddy_reverse_proxy 0; echo \"rc=$?\"\n"
+		script := proxyHelpers(t) + wizard + "\nbefore_show_menu() { :; }\ncaddy_ensure() { return 0; }\ncaddy_validate() { return 0; }\ncaddy_restart_checked() { return 0; }\ncaddy_port_conflict() { :; }\n" +
+			"setup_caddy_reverse_proxy 0; echo \"rc=$?\"\n"
+		script = caddyScript(t, dir) + caddyInstallScript(t, dir, script)
 		script = strings.ReplaceAll(script, "/etc/caddy", filepath.ToSlash(dir)+"/caddy")
 		script = strings.ReplaceAll(script, "/etc/FNode", filepath.ToSlash(dir)+"/FNode")
 		out, _ = bashRun(t, script, env, stdin)
@@ -205,7 +208,7 @@ func TestCaddyWizard_ProxyTargetInCaddyfile(t *testing.T) {
 		{"custom bad then good", "3\nnope nope\ndecoy.example.com\n", "https://decoy.example.com"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			cf, out, rc := run(t, "a.example.com\ntoken123\n"+c.menu, nil)
+			cf, out, rc := run(t, "a.example.com\n"+legacyToken+"\n"+c.menu, nil)
 			if rc != 0 {
 				t.Fatalf("rc=%d\n%s", rc, out)
 			}
@@ -227,7 +230,7 @@ func TestCaddyWizard_ProxyTargetInCaddyfile(t *testing.T) {
 	}
 
 	t.Run("empty = random pick, printed and used", func(t *testing.T) {
-		cf, out, rc := run(t, "a.example.com\ntoken123\n\n", nil)
+		cf, out, rc := run(t, "a.example.com\n"+legacyToken+"\n\n", nil)
 		if rc != 0 {
 			t.Fatalf("rc=%d\n%s", rc, out)
 		}
@@ -243,14 +246,14 @@ func TestCaddyWizard_ProxyTargetInCaddyfile(t *testing.T) {
 	})
 
 	t.Run("non-interactive target", func(t *testing.T) {
-		cf, out, rc := run(t, "a.example.com\ntoken123\n", []string{"CADDY_PROXY_DEST=https://decoy.example.com"})
+		cf, out, rc := run(t, "a.example.com\n"+legacyToken+"\n", []string{"CADDY_PROXY_DEST=https://decoy.example.com"})
 		if rc != 0 || !strings.Contains(cf, "reverse_proxy https://decoy.example.com {") || strings.Contains(out, "请选择 [1/2/3") {
 			t.Errorf("rc=%d (the menu must not be shown)\n%s\n%s", rc, out, cf)
 		}
 	})
 
 	t.Run("invalid non-interactive target aborts before writing anything", func(t *testing.T) {
-		cf, out, rc := run(t, "a.example.com\ntoken123\n", []string{"CADDY_PROXY_DEST=bad url"})
+		cf, out, rc := run(t, "a.example.com\n"+legacyToken+"\n", []string{"CADDY_PROXY_DEST=bad url"})
 		if rc == 0 || cf != "" || !strings.Contains(out, "配置已中止") {
 			t.Errorf("rc=%d caddyfile=%q\n%s", rc, cf, out)
 		}

@@ -219,6 +219,7 @@ func (c *Controller) applyUpdate(newN *panel.NodeInfo, newU []panel.UserInfo, ne
 		c.rebuild = false
 		c.applyIntervals(newN)
 		log.WithField("tag", c.tag).Infof("Added %d new users", len(c.userList))
+		c.logPortHop(newN)
 		// exit
 		return nil
 	}
