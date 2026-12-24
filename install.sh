@@ -854,7 +854,8 @@ uninstall_FNode() {
     rm /etc/FNode/ -rf
     rm /usr/local/FNode/ -rf
     rm -f /etc/cron.d/FNode-cleanlog /etc/periodic/weekly/fnode-cleanlog
-    (crontab -l 2>/dev/null | grep -v "FNode clearlog") | crontab - 2>/dev/null || true
+    rm -f /etc/cron.d/FNode-simpage-sync /etc/periodic/15min/fnode-simpage-sync
+    (crontab -l 2>/dev/null | grep -v -e "FNode clearlog" -e "FNode simpage sync") | crontab - 2>/dev/null || true
     rm -f /usr/bin/FNode /usr/bin/fnode
     echo -e "${green}FNode 已卸载 (uninstalled)${plain}"
 }

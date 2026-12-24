@@ -110,7 +110,7 @@ before_show_menu() {
 
 # Version of this script (not of the FNode program): the release date, plus .2, .3
 # for more releases on the same day. Raise it with every change that is pushed.
-FNODE_SCRIPT_VERSION="2026.12.23"
+FNODE_SCRIPT_VERSION="2026.12.24"
 
 # Branch of tavut846/FNode that holds these scripts (script files live at the branch root)
 FNODE_BRANCH="${FNODE_BRANCH:-FNode-script}"
@@ -269,10 +269,12 @@ uninstall() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
+    porthop_forget
     rm /etc/FNode/ -rf
     rm /usr/local/FNode/ -rf
     rm -f /etc/cron.d/FNode-cleanlog /etc/periodic/weekly/fnode-cleanlog
     (crontab -l 2>/dev/null | grep -v "FNode clearlog") | crontab - 2>/dev/null || true
+    simpage_auto off >/dev/null
 
     echo ""
     echo -e "卸载成功，如果你想删除此脚本，则退出脚本后运行 ${green}rm /usr/bin/FNode -f${plain} 进行删除"
@@ -1091,9 +1093,190 @@ open_ports() {
     iptables -t mangle -F 2>/dev/null
     iptables -F 2>/dev/null
     iptables -X 2>/dev/null
+    porthop_apply   # the flush above also dropped the port hopping redirects
     netfilter-persistent save 2>/dev/null
     echo -e "${green}放开防火墙端口成功！${plain}"
 }
+
+# ---- port hopping helpers (tested by conf/porthop_script_test.go) ----
+# iptables rules live in memory only. The ranges are kept in PORTHOP_CONF and a small
+# service puts them back at boot and at every FNode start (`FNode porthop apply`).
+PORTHOP_CONF="/etc/FNode/porthop.conf"   # one "10000:20000 443" per line
+PORTHOP_UNIT="/etc/systemd/system/FNode-porthop.service"
+PORTHOP_INIT="/etc/init.d/FNode-porthop"
+
+# porthop_range <10000-20000|10000:20000>: the range as 10000:20000, fails when invalid
+porthop_range() {
+    [[ "$1" =~ ^([1-9][0-9]{0,4})[:-]([1-9][0-9]{0,4})$ ]] || return 1
+    ((BASH_REMATCH[1] < BASH_REMATCH[2] && BASH_REMATCH[2] <= 65535)) || return 1
+    printf '%s:%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+porthop_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
+
+# porthop_redirect <iptables|ip6tables> <range> <port>: add the redirect unless it is
+# there; the same range sent to another port is dropped, the first rule would win
+porthop_redirect() {
+    local tool="$1" range="$2" port="$3" old
+    while read -r old; do
+        [[ -z "$old" || "$old" == "$port" ]] || "$tool" -w -t nat -D PREROUTING -p udp --dport "$range" -j REDIRECT --to-ports "$old"
+    done < <("$tool" -w -t nat -S PREROUTING 2>/dev/null | sed -n "s/^-A PREROUTING -p udp -m udp --dport ${range} -j REDIRECT --to-ports \([0-9]*\)\$/\1/p")
+    "$tool" -w -t nat -C PREROUTING -p udp --dport "$range" -j REDIRECT --to-ports "$port" 2>/dev/null ||
+        "$tool" -w -t nat -A PREROUTING -p udp --dport "$range" -j REDIRECT --to-ports "$port"
+}
+
+# porthop_ensure <range> <port>: IPv4 must work, IPv6 is best effort
+porthop_ensure() {
+    if ! command -v iptables &>/dev/null; then
+        echo -e "${red}缺少 iptables，请先安装: apt install iptables / yum install iptables / apk add iptables ip6tables${plain}"
+        return 1
+    fi
+    porthop_redirect iptables "$1" "$2" || return 1
+    if command -v ip6tables &>/dev/null; then porthop_redirect ip6tables "$1" "$2" 2>/dev/null; fi
+    return 0
+}
+
+# porthop_apply: put every saved redirect back
+porthop_apply() {
+    local r port range rc=0
+    [[ -f "$PORTHOP_CONF" ]] || return 0
+    while read -r r port _; do
+        [[ -z "$r" || "$r" == \#* ]] && continue
+        if ! range=$(porthop_range "$r") || ! porthop_port "$port"; then
+            echo -e "${red}${PORTHOP_CONF} 中的无效行已忽略: ${r} ${port}${plain}"
+            rc=1
+            continue
+        fi
+        porthop_ensure "$range" "$port" || rc=1
+    done < "$PORTHOP_CONF"
+    return $rc
+}
+
+# porthop_service_on: run porthop_apply at boot, before FNode, and at each FNode start
+porthop_service_on() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        cat > "$PORTHOP_INIT" <<'EOF' || return 1
+#!/sbin/openrc-run
+description="FNode UDP port hopping redirects"
+
+depend() {
+        after net firewall iptables ip6tables nftables
+        before FNode
+}
+
+start() {
+        ebegin "Restoring the UDP port hopping redirects"
+        /usr/bin/FNode porthop apply
+        eend $?
+}
+EOF
+        chmod +x "$PORTHOP_INIT" && rc-update add FNode-porthop default >/dev/null
+        return
+    fi
+    # no RemainAfterExit: the unit goes back to inactive, so every FNode start runs it again
+    cat > "$PORTHOP_UNIT" <<'EOF' || return 1
+[Unit]
+Description=FNode UDP port hopping redirects
+After=network.target netfilter-persistent.service iptables.service ip6tables.service nftables.service firewalld.service ufw.service
+Before=FNode.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/FNode porthop apply
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target FNode.service
+EOF
+    systemctl daemon-reload && systemctl enable FNode-porthop.service >/dev/null 2>&1
+}
+
+porthop_service_off() {
+    if [[ -f "$PORTHOP_INIT" ]]; then
+        rc-update del FNode-porthop default >/dev/null 2>&1
+        rm -f "$PORTHOP_INIT"
+    fi
+    if [[ -f "$PORTHOP_UNIT" ]]; then
+        systemctl disable FNode-porthop.service >/dev/null 2>&1
+        rm -f "$PORTHOP_UNIT"
+        systemctl daemon-reload
+    fi
+    return 0
+}
+
+# porthop_save: where iptables-persistent is installed, keep its copy in step
+porthop_save() {
+    if command -v netfilter-persistent &>/dev/null; then netfilter-persistent save >/dev/null 2>&1; fi
+    return 0
+}
+
+# porthop_add <range> <port>: redirect now, remember it, restore it at boot
+porthop_add() {
+    local range port="$2" keep=""
+    if ! range=$(porthop_range "$1"); then
+        echo -e "${red}端口范围无效: $1 (例如: 10000:20000 或 10000-20000)${plain}"
+        return 1
+    fi
+    if ! porthop_port "$port"; then
+        echo -e "${red}监听端口无效: ${port}${plain}"
+        return 1
+    fi
+    if ! porthop_ensure "$range" "$port"; then
+        echo -e "${red}添加 UDP 端口转发失败: ${range} -> ${port}${plain}"
+        return 1
+    fi
+    [[ -f "$PORTHOP_CONF" ]] && keep=$(awk -v r="$range" '{ k = $1; sub(/-/, ":", k) } k != r' "$PORTHOP_CONF")
+    if ! { mkdir -p "${PORTHOP_CONF%/*}" && printf '%s\n' ${keep:+"$keep"} "${range} ${port}" > "${PORTHOP_CONF}.tmp" &&
+        mv -f "${PORTHOP_CONF}.tmp" "$PORTHOP_CONF" && porthop_service_on; }; then
+        echo -e "${red}转发已生效，但无法设置开机恢复，重启 VPS 后会丢失: ${range} -> ${port}${plain}"
+        return 1
+    fi
+    porthop_save
+    echo -e "${green}成功配置 UDP 端口转发: ${range} -> ${port} (重启 VPS 后自动恢复)${plain}"
+}
+
+# porthop_forget: remove the saved redirects, their file and the service
+porthop_forget() {
+    local r port range tool
+    if [[ -f "$PORTHOP_CONF" ]]; then
+        while read -r r port _; do
+            range=$(porthop_range "$r") && porthop_port "$port" || continue
+            for tool in iptables ip6tables; do
+                "$tool" -w -t nat -D PREROUTING -p udp --dport "$range" -j REDIRECT --to-ports "$port" 2>/dev/null
+            done
+        done < "$PORTHOP_CONF"
+        rm -f "$PORTHOP_CONF"
+        porthop_save
+    fi
+    porthop_service_off
+}
+
+porthop_show() {
+    echo -e "${green}=== 已保存的转发 (重启后自动恢复) ===${plain}"
+    if [[ -s "$PORTHOP_CONF" ]]; then
+        cat "$PORTHOP_CONF"
+    else
+        echo -e "${yellow}无。下面若有手动或旧版脚本添加的规则，重启后可能丢失，请用选项 2 重新添加一次。${plain}"
+    fi
+    echo -e "${green}=== iptables NAT PREROUTING 规则 ===${plain}"
+    iptables -t nat -L PREROUTING -n -v --line-numbers 2>/dev/null
+    if command -v ip6tables &>/dev/null; then
+        echo -e "${green}=== ip6tables NAT PREROUTING 规则 ===${plain}"
+        ip6tables -t nat -L PREROUTING -n -v --line-numbers 2>/dev/null
+    fi
+}
+
+# porthop_run [add <range> [port]|apply|show]: no argument opens the menu
+porthop_run() {
+    case "$1" in
+        "") setup_hy2_port_hopping ;;
+        add) porthop_add "$2" "${3:-443}" ;;
+        apply) porthop_apply ;;
+        show|list) porthop_show ;;
+        *) echo "用法: FNode porthop [add 端口范围 [监听端口]|apply|show]"; return 1 ;;
+    esac
+}
+# ---- end port hopping helpers ----
 
 # Hysteria 2 多端口/端口跳跃 (Port Hopping) NAT 转发设置
 setup_hy2_port_hopping() {
@@ -1106,12 +1289,7 @@ setup_hy2_port_hopping() {
     read -rp "请输入选项 [0-3]: " opt
     case "$opt" in
         1)
-            echo -e "${green}=== iptables NAT PREROUTING 规则 ===${plain}"
-            iptables -t nat -L PREROUTING -n -v --line-numbers 2>/dev/null
-            if command -v ip6tables &>/dev/null; then
-                echo -e "${green}=== ip6tables NAT PREROUTING 规则 ===${plain}"
-                ip6tables -t nat -L PREROUTING -n -v --line-numbers 2>/dev/null
-            fi
+            porthop_show
             ;;
         2)
             read -rp "请输入 FNode 实际监听的 UDP 端口 (默认: 443): " s_port
@@ -1121,23 +1299,11 @@ setup_hy2_port_hopping() {
                 echo -e "${red}端口范围不能为空！${plain}"
                 return
             fi
-            c_range="${c_range//-/:}"
-
-            iptables -t nat -A PREROUTING -p udp --dport "$c_range" -j REDIRECT --to-ports "$s_port"
-            if command -v ip6tables &>/dev/null; then
-                ip6tables -t nat -A PREROUTING -p udp --dport "$c_range" -j REDIRECT --to-ports "$s_port" 2>/dev/null
-            fi
-
-            if command -v netfilter-persistent &>/dev/null; then
-                netfilter-persistent save 2>/dev/null
-            elif command -v iptables-save &>/dev/null; then
-                mkdir -p /etc/iptables
-                iptables-save > /etc/iptables/rules.v4 2>/dev/null
-            fi
-            echo -e "${green}成功配置 UDP 端口转发: ${c_range} -> ${s_port}${plain}"
+            porthop_add "$c_range" "$s_port"
             ;;
         3)
             echo -e "${yellow}正在清除 NAT PREROUTING 端口转发规则...${plain}"
+            porthop_forget   # or the next boot brings them back
             iptables -t nat -F PREROUTING 2>/dev/null
             if command -v ip6tables &>/dev/null; then
                 ip6tables -t nat -F PREROUTING 2>/dev/null
@@ -1228,9 +1394,73 @@ caddy_fetch_cf() {
     return 1
 }
 
+# caddy_openrc_unit [old]: the OpenRC service file (Alpine). "old" is the one written
+# up to 2026.12.23: it never loaded caddy.env, so Caddy exited right after the start.
+caddy_openrc_unit() {
+    cat <<'EOF'
+#!/sbin/openrc-run
+
+name="caddy"
+description="Caddy web server"
+
+command="/usr/bin/caddy"
+command_args="run --config /etc/caddy/Caddyfile"
+command_user="root"
+pidfile="/run/caddy.pid"
+command_background="yes"
+
+depend() {
+    need net
+}
+EOF
+    [[ "$1" == "old" ]] && return 0
+    cat <<'EOF'
+
+# Put the KEY=value lines of caddy.env (the Cloudflare token) into Caddy's environment
+# at every start. They are data and are never run as shell code. Only upper-case names
+# are taken: the others, PATH and RC_* could change how this service itself runs.
+start_pre() {
+    local line key
+    [ -f /etc/caddy/caddy.env ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        key="${line%%=*}"
+        case "$line" in *=*) ;; *) continue ;; esac
+        case "$key" in ''|[0-9]*|*[!A-Z0-9_]*|PATH|IFS|ENV|LD_*|RC_*) continue ;; esac
+        export "$key=${line#*=}"
+    done < /etc/caddy/caddy.env
+    return 0
+}
+EOF
+}
+
+# caddy_fix_openrc_unit: replace the service file an older FNode wrote. Any other file
+# is only reported, unless it already mentions caddy.env.
+caddy_fix_openrc_unit() {
+    local unit=/etc/init.d/caddy now
+    [[ -f "$unit" ]] || return 0
+    now=$(cat "$unit")
+    [[ "$now" != "$(caddy_openrc_unit)" ]] || return 0
+    if [[ "$now" == "$(caddy_openrc_unit old)" ]]; then
+        if caddy_openrc_unit > "$unit" && chmod +x "$unit"; then
+            echo -e "${yellow}已修复 ${unit}: 启动时会读取 /etc/caddy/caddy.env (旧版本没有读取 Token，Caddy 启动后会立即退出)。${plain}"
+            return 0
+        fi
+        echo -e "${red}无法写入 ${unit}。${plain}"
+        return 1
+    fi
+    [[ "$now" == *"caddy.env"* ]] && return 0
+    echo -e "${yellow}${unit} 不是 FNode 写入的内容 (手动修改过或来自其他软件包)，没有改动。它没有读取 /etc/caddy/caddy.env，Caddy 可能因缺少 Cloudflare Token 而无法启动。${plain}"
+    echo -e "${yellow}请自行在该文件中加载 caddy.env；或删除该文件后运行 FNode install_caddy，由 FNode 重新生成。${plain}"
+}
+
 # caddy_fix_unit: drop `--environ` from the systemd unit's ExecStart (it prints
-# every environment variable, the Cloudflare token included, into the journal)
+# every environment variable, the Cloudflare token included, into the journal);
+# on Alpine repair the OpenRC service instead
 caddy_fix_unit() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        caddy_fix_openrc_unit
+        return
+    fi
     local unit=/etc/systemd/system/caddy.service
     [[ -f "$unit" ]] || return 0
     grep -q -- 'caddy run --environ' "$unit" || return 0
@@ -1303,16 +1533,19 @@ caddy_token_ok() {
     return 1
 }
 
-# caddy_validate: caddy validate on /etc/caddy/Caddyfile with the saved token in
-# the environment; prints Caddy's (masked) error on failure
+# caddy_with_env <command...>: run it in a subshell with caddy.env in the environment
+caddy_with_env() (
+    if [[ -f /etc/caddy/caddy.env ]]; then
+        while IFS='=' read -r k v; do [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$k=$v"; done < /etc/caddy/caddy.env
+    fi
+    "$@"
+)
+
+# caddy_validate [file]: caddy validate on /etc/caddy/Caddyfile (or a copy of it) with
+# the saved token in the environment; prints Caddy's (masked) error on failure
 caddy_validate() {
-    local out rc k v
-    out=$(
-        if [[ -f /etc/caddy/caddy.env ]]; then
-            while IFS='=' read -r k v; do [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$k=$v"; done < /etc/caddy/caddy.env
-        fi
-        caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1
-    )
+    local out rc
+    out=$(caddy_with_env caddy validate --config "${1:-/etc/caddy/Caddyfile}" --adapter caddyfile 2>&1)
     rc=$?
     if [[ $rc -ne 0 ]]; then
         echo "$out" | caddy_mask
@@ -1325,10 +1558,15 @@ caddy_validate() {
 caddy_restart_checked() {
     if [[ x"${release}" == x"alpine" ]]; then
         service caddy restart >/dev/null 2>&1
-        sleep 2
-        service caddy status >/dev/null 2>&1 && return 0
-        echo -e "${red}Caddy 服务未运行 (service caddy status)。${plain}"
-        return 1
+        # OpenRC reports "started" at once, so watch for a Caddy that exits a little later
+        local i
+        for i in 1 2 3 4 5; do
+            sleep 1
+            service caddy status >/dev/null 2>&1 && continue
+            echo -e "${red}Caddy 服务未运行 (service caddy status): 没有启动，或启动后退出。查看原因: caddy validate --config /etc/caddy/Caddyfile --envfile /etc/caddy/caddy.env${plain}"
+            return 1
+        done
+        return 0
     fi
     systemctl restart caddy >/dev/null 2>&1
     sleep 2
@@ -1444,22 +1682,7 @@ install_caddy() {
     rm -f "$tmpbin"
 
     if [[ x"${release}" == x"alpine" ]]; then
-        cat <<EOF > /etc/init.d/caddy
-#!/sbin/openrc-run
-
-name="caddy"
-description="Caddy web server"
-
-command="/usr/bin/caddy"
-command_args="run --config /etc/caddy/Caddyfile"
-command_user="root"
-pidfile="/run/caddy.pid"
-command_background="yes"
-
-depend() {
-    need net
-}
-EOF
+        caddy_openrc_unit > /etc/init.d/caddy
         chmod +x /etc/init.d/caddy
         rc-update add caddy default >/dev/null 2>&1
     else
@@ -1635,20 +1858,787 @@ caddy_first_domain() {
 
 # ---- end caddy https_port helpers ----
 
+# ---- sim page helpers (tested by conf/simpage_test.go) ----
+# Sim Page is the separate project that serves the camouflage ("simulate") sites.
+# FNode reads its public host list with a read-only token: GET <address>/api/v1/hosts.
+# Everything it returns is untrusted: ids, URLs and titles are checked here before
+# they reach the terminal, the state files or the Caddyfile. Print API text with
+# printf '%s', never with echo -e (a title may contain a literal \033).
+SIMPAGE_CONF="/etc/FNode/simpage.conf"        # address and token
+SIMPAGE_CACHE="/etc/FNode/simpage-hosts.tsv"  # last good list: id, url, title
+SIMPAGE_SITES="/etc/FNode/simpage-sites.tsv"  # domain, mode (site|random), site id or -, url written by FNode
+SIMPAGE_LOG="/etc/FNode/simpage-sync.log"     # results of the last syncs
+
+# simpage_conf_get <key>: a value of the connection file
+simpage_conf_get() {
+    [[ -f "$SIMPAGE_CONF" ]] || return 0
+    sed -n "s/^$1=//p" "$SIMPAGE_CONF" 2>/dev/null | head -n 1
+}
+
+# simpage_write <file>: stdin -> file, root-only (600), replaced in one step
+simpage_write() {
+    local f="$1" tmp
+    mkdir -p "${f%/*}" || return 1
+    tmp=$(mktemp "${f%/*}/.simpage.XXXXXX") || return 1
+    if cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$f"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+simpage_valid_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; }
+simpage_valid_token() { [[ "$1" =~ ^simp_[A-Za-z0-9]{49}$ ]]; }
+
+# simpage_check_url <address>: the normalised Sim Page address on stdout. The token
+# is sent there, so plain http is only accepted for this machine itself.
+simpage_check_url() {
+    local u host
+    if [[ "$1" =~ ^http://\[::1\](:[0-9]{1,5})?/*$ ]]; then
+        printf 'http://[::1]%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if ! u=$(caddy_normalize_proxy_dest "$1"); then
+        echo -e "${red}Sim Page 地址无效 (需要 https://域名[:端口]，不含路径/空格)。${plain}" >&2
+        return 1
+    fi
+    if [[ "$u" == http://* ]]; then
+        host="${u#http://}"; host="${host%%:*}"
+        if ! [[ "$host" == "localhost" || "$host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+            echo -e "${red}Sim Page 地址必须用 https:// (只有本机 127.0.0.1 / localhost 可以用 http://)，否则 Token 会明文传输。${plain}" >&2
+            return 1
+        fi
+    fi
+    printf '%s' "$u"
+}
+
+# simpage_public_url <normalised url>: its host is a public name or address. A list
+# entry such as http://127.0.0.1:2019 would publish a local service of this node
+# (here Caddy's admin API) through the decoy site.
+simpage_public_url() {
+    local h="${1#*://}" port="" a b o
+    if [[ "$h" == *:* ]]; then port="${h##*:}"; h="${h%:*}"; fi
+    if [[ -n "$port" ]] && ! { ((10#$port >= 1)) && ((10#$port <= 65535)); }; then return 1; fi
+    h="${h,,}"
+    if [[ "$h" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        for o in ${h//./ }; do
+            [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((o <= 255)) || return 1
+        done
+        a="${h%%.*}"; b="${h#*.}"; b="${b%%.*}"
+        if ((a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168))); then return 1; fi
+        return 0
+    fi
+    [[ "$h" == *.* && "$h" != *..* && ${#h} -le 253 ]] || return 1
+    case "$h" in *.localhost|*.local|*.internal|*.lan|*.home.arpa) return 1 ;; esac
+    # the last label of a real name starts with a letter (0x7f.1 and 127.1 do not)
+    [[ "${h##*.}" =~ ^[a-z][a-z0-9-]*$ ]]
+}
+
+# simpage_parse <json file>: one checked "id<TAB>url<TAB>title" line per usable host,
+# then "!<number of entries that were dropped>". Fails when it is not a v1 answer.
+simpage_parse() {
+    local raw id url title norm bad=0 seen="|"
+    raw=$(jq -rs '
+        # drop control, bidi, zero-width and tag characters
+        def clean: explode | map(select(. >= 32 and (. < 127 or . > 159) and . != 173 and . != 1564
+            and (. < 8203 or . > 8207) and (. < 8232 or . > 8238) and (. < 8288 or . > 8303)
+            and . != 65279 and (. < 917504 or . > 917631))) | .[0:60] | implode;
+        def plain: type == "string" and length > 0 and length <= 300 and (explode | map(select(. <= 32 or . >= 127)) | length == 0);
+        if length == 1 and (.[0] | type == "object" and .version == 1 and (.hosts | type == "array")) then
+            .[0].hosts[]
+            | if type == "object" and (.id | plain) and (.url | plain)
+              then [.id, .url, (.title | if type == "string" then clean else "" end)] | join("\t")
+              else "!" end
+        else error("not a version 1 answer") end' "$1" 2>/dev/null) || return 1
+    while IFS=$'\t' read -r id url title; do
+        [[ -n "$id" ]] || continue
+        if ! simpage_valid_id "$id" || [[ "$seen" == *"|${id}|"* ]] ||
+            ! norm=$(caddy_normalize_proxy_dest "$url") || ! simpage_public_url "$norm"; then
+            bad=$((bad + 1))
+            continue
+        fi
+        seen+="${id}|"
+        printf '%s\t%s\t%s\n' "$id" "$norm" "${title:-$id}"
+    done <<< "$raw"
+    printf '!%s\n' "$bad"
+}
+
+# simpage_request <address> <token> [etag]: one API call. Prints four lines (status
+# ok|same|empty|error, ETag, detail, number of dropped entries), then the hosts.
+# Runs in a subshell, so its temp folder goes away on every exit. The token goes to
+# curl in a root-only file, never on the command line; redirects are not followed.
+simpage_request() (
+    url="$1"; token="$2"; etag="$3"
+    say() { printf '%s\n%s\n%s\n%s\n' "$1" "$2" "$(printf '%s' "$3" | tr -d '\000-\037\177' | cut -c 1-300)" "${4:-0}"; }
+    command -v curl >/dev/null 2>&1 || { say error "" "缺少 curl"; exit 0; }
+    command -v jq >/dev/null 2>&1 || { say error "" "缺少 jq，无法解析返回内容，请先安装: apt install jq / yum install jq / apk add jq"; exit 0; }
+    umask 077
+    tmp=$(mktemp -d) || { say error "" "无法创建临时目录"; exit 0; }
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 130' INT TERM HUP
+    {
+        printf 'header = "Authorization: Bearer %s"\n' "$token"
+        printf 'header = "Accept: application/json"\n'
+        [[ -z "$etag" ]] || printf 'header = "If-None-Match: %s"\n' "${etag//\"/\\\"}"
+    } > "$tmp/curl.conf"
+    opts=(--proto '=https')
+    if [[ "$url" == http://* ]]; then opts=(--proto '=http' --noproxy '*'); fi
+    ulimit -f 4096 2>/dev/null   # a reply without an end must not fill the disk
+    code=$(curl -q -sS "${opts[@]}" -K "$tmp/curl.conf" --connect-timeout 10 -m 25 --max-filesize 1048576 \
+        -D "$tmp/hdr" -o "$tmp/body" -w '%{http_code}' "${url}/api/v1/hosts" 2>"$tmp/err")
+    rc=$?
+    # header <name>: its value in the final answer (a proxy adds its own block before it)
+    header() {
+        awk -v k="$1" '{ sub(/\r$/, "") } /^HTTP\// { v = ""; next }
+            { i = index($0, ":"); if (i && tolower(substr($0, 1, i - 1)) == k) { v = substr($0, i + 1); gsub(/^[ \t]+|[ \t]+$/, "", v) } }
+            END { print v }' "$tmp/hdr" 2>/dev/null
+    }
+    if [[ $rc -ne 0 ]]; then
+        say error "" "连接失败: $(head -n 1 "$tmp/err" | grep . || echo "curl 错误 ${rc}")"
+        exit 0
+    fi
+    case "$code" in
+        200)
+            if ! list=$(simpage_parse "$tmp/body"); then
+                say error "" "返回内容不是有效的 Sim Page v1 列表"
+                exit 0
+            fi
+            bad="${list##*\!}"
+            hosts=$(printf '%s\n' "$list" | sed '$d')
+            tag=$(header etag)
+            # kept only when complete: after a 304 the dropped entries would be forgotten
+            if [[ "$bad" != "0" ]] || ! [[ "$tag" =~ ^(W/)?\"[A-Za-z0-9._:/+=-]{1,200}\"$ ]]; then tag=""; fi
+            if [[ -n "$hosts" ]]; then
+                say ok "$tag" "" "$bad"
+                printf '%s\n' "$hosts"
+            elif [[ "$bad" != "0" ]]; then
+                say error "" "列表里的 ${bad} 个站点都无效 (网址或 id 不合规)"
+            else
+                say empty "" "Sim Page 目前没有启用且带公开网址的站点 (空列表)"
+            fi
+            ;;
+        304)
+            if [[ -n "$etag" ]]; then say same "$etag" ""; else say error "" "意外的 HTTP 304"; fi
+            ;;
+        401) say error "" "Token 无效、已过期或已撤销 (HTTP 401)，请在 Sim Page 管理页新建 Token 后重新连接" ;;
+        429)
+            wait_s=$(header retry-after)
+            if [[ "$wait_s" =~ ^[0-9]{1,6}$ ]]; then wait_s="，请 ${wait_s} 秒后再试"; else wait_s="，请稍后再试"; fi
+            say error "" "请求过于频繁 (HTTP 429)${wait_s}"
+            ;;
+        3??) say error "" "地址发生跳转 (HTTP ${code})，请填写最终的 https 地址" ;;
+        404) say error "" "该地址没有主机列表接口 (HTTP 404)，请检查地址，或升级 Sim Page" ;;
+        *) say error "" "HTTP ${code}" ;;
+    esac
+)
+
+# simpage_cache_rows <address>: the cached hosts of that address, checked again
+simpage_cache_rows() {
+    local id url title
+    [[ -f "$SIMPAGE_CACHE" ]] || return 0
+    [[ "$(sed -n 's/^#url=//p' "$SIMPAGE_CACHE" | head -n 1)" == "$1" ]] || return 0
+    while IFS=$'\t' read -r id url title; do
+        [[ "$id" != \#* ]] && simpage_valid_id "$id" && [[ "$(caddy_normalize_proxy_dest "$url")" == "$url" ]] &&
+            simpage_public_url "$url" && printf '%s\t%s\t%s\n' "$id" "$url" "${title:-$id}"
+    done < "$SIMPAGE_CACHE"
+    return 0
+}
+
+# simpage_take <address> <output of simpage_request>: fill SIMPAGE_HOSTS / SIMPAGE_ERR /
+# SIMPAGE_SKIPPED and keep a good list. 0 = a live list, 1 = error, 2 = empty list.
+simpage_take() {
+    local url="$1" st etag detail hosts
+    { IFS= read -r st; IFS= read -r etag; IFS= read -r detail; IFS= read -r SIMPAGE_SKIPPED; hosts=$(cat); } <<< "$2"
+    SIMPAGE_HOSTS=""; SIMPAGE_ERR="$detail"
+    case "$st" in
+        ok)
+            SIMPAGE_HOSTS="$hosts"
+            { printf '#url=%s\n#etag=%s\n' "$url" "$etag"; printf '%s\n' "$hosts"; } | simpage_write "$SIMPAGE_CACHE"
+            return 0
+            ;;
+        same) SIMPAGE_HOSTS=$(simpage_cache_rows "$url"); [[ -n "$SIMPAGE_HOSTS" ]]; return ;;
+        empty) return 2 ;;
+        *) SIMPAGE_ERR="${detail:-未知错误}"; return 1 ;;
+    esac
+}
+
+# simpage_fetch: ask the connected Sim Page. 0 / 1 / 2 as above, 3 = not connected.
+simpage_fetch() {
+    local url token etag=""
+    SIMPAGE_HOSTS=""; SIMPAGE_ERR=""; SIMPAGE_SKIPPED=0
+    url=$(simpage_conf_get SIMPAGE_URL); token=$(simpage_conf_get SIMPAGE_TOKEN)
+    if [[ -z "$url" || -z "$token" ]]; then
+        SIMPAGE_ERR="尚未连接 Sim Page (连接: FNode simpage set)"
+        return 3
+    fi
+    if ! url=$(simpage_check_url "$url" 2>/dev/null) || ! simpage_valid_token "$token"; then
+        SIMPAGE_ERR="${SIMPAGE_CONF} 里的地址或 Token 无效，请重新连接: FNode simpage set"
+        return 1
+    fi
+    if [[ -n "$(simpage_cache_rows "$url")" ]]; then
+        etag=$(sed -n 's/^#etag=//p' "$SIMPAGE_CACHE" | head -n 1)
+    fi
+    simpage_take "$url" "$(simpage_request "$url" "$token" "$etag")"
+}
+
+# simpage_load_hosts: SIMPAGE_HOSTS for the menus, once per command (clear
+# SIMPAGE_LOADED to ask again): the live list, else the last good one. Says why
+# when it is not live. Returns 1 when only the built-in news / hub are left.
+simpage_load_hosts() {
+    local rc url
+    if [[ -n "${SIMPAGE_LOADED:-}" ]]; then [[ -n "${SIMPAGE_HOSTS:-}" ]]; return; fi
+    SIMPAGE_LOADED=1; SIMPAGE_SOURCE=""
+    simpage_fetch; rc=$?
+    if [[ $rc -eq 0 ]]; then
+        SIMPAGE_SOURCE="live"
+        if [[ "$SIMPAGE_SKIPPED" != "0" ]]; then echo -e "${yellow}已忽略 Sim Page 返回的 ${SIMPAGE_SKIPPED} 个无效站点。${plain}"; fi
+        return 0
+    fi
+    if [[ $rc -ne 3 ]]; then
+        printf "${yellow}无法读取 Sim Page 列表: %s${plain}\n" "$SIMPAGE_ERR"
+        url=$(simpage_check_url "$(simpage_conf_get SIMPAGE_URL)" 2>/dev/null)
+        [[ -z "$url" ]] || SIMPAGE_HOSTS=$(simpage_cache_rows "$url")
+        if [[ -n "$SIMPAGE_HOSTS" ]]; then
+            SIMPAGE_SOURCE="cache"
+            echo -e "${yellow}改用上次成功读取的列表 ($(date -r "$SIMPAGE_CACHE" '+%F %T' 2>/dev/null))。${plain}"
+            return 0
+        fi
+    else
+        echo -e "${yellow}${SIMPAGE_ERR}${plain}"
+    fi
+    echo -e "${yellow}改用内置站点 simulate-news / simulate-hub。${plain}"
+    return 1
+}
+
+# simpage_print_hosts: the loaded hosts as a list
+simpage_print_hosts() {
+    local id url title
+    while IFS=$'\t' read -r id url title; do
+        [[ -z "$id" ]] || printf '  - %s  %s  [%s]\n' "$title" "$url" "$id"
+    done <<< "$SIMPAGE_HOSTS"
+}
+
+# simpage_sites_put <reset|merge>: stdin rows "domain<TAB>mode<TAB>id<TAB>url". merge
+# keeps the records of other domains, reset forgets them. A row whose mode is not
+# site or random only removes the domain's record (its target is then left alone).
+simpage_sites_put() {
+    local how="$1" dom mode id url out="" names="|"
+    while IFS=$'\t' read -r dom mode id url; do
+        [[ "$dom" =~ ^[A-Za-z0-9*._-]+$ ]] || continue
+        names+="${dom}|"
+        if [[ "$mode" == "site" || "$mode" == "random" ]]; then out+="${dom}"$'\t'"${mode}"$'\t'"${id:--}"$'\t'"${url}"$'\n'; fi
+    done
+    if [[ "$how" == "merge" && -f "$SIMPAGE_SITES" ]]; then
+        while IFS=$'\t' read -r dom mode id url; do
+            [[ -z "$dom" || "$names" == *"|${dom}|"* ]] || out+="${dom}"$'\t'"${mode}"$'\t'"${id}"$'\t'"${url}"$'\n'
+        done < "$SIMPAGE_SITES"
+    fi
+    if [[ -z "$out" ]]; then rm -f "$SIMPAGE_SITES"; return 0; fi
+    printf '%s' "$out" | simpage_write "$SIMPAGE_SITES"
+}
+
+# simpage_lock / simpage_unlock: one host change at a time (cron and a person)
+simpage_lock() {
+    local i
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "${SIMPAGE_CONF%/*}"
+    exec 9>"${SIMPAGE_CONF%/*}/.simpage.lock" || return 0
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        flock -n 9 && return 0
+        sleep 1
+    done
+    exec 9>&-
+    echo -e "${red}另一个 Sim Page 操作正在进行，请稍后再试。${plain}"
+    return 1
+}
+simpage_unlock() { { exec 9>&-; } 2>/dev/null; return 0; }
+
+# caddy_site_locate <Caddyfile> <domain>: where the domain's proxy target is written:
+# "OK<TAB>line of reverse_proxy<TAB>line of header_up Host<TAB>url<TAB>host", or
+# "ERR<TAB>none|dup|multi|edited" when there is no such site, two of them, a block
+# shared by several addresses, or one without the shape the wizard writes.
+caddy_site_locate() {
+    DOM="$2" awk '
+        function strip(s) { sub(/#.*/, "", s); gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+        BEGIN { want = ENVIRON["DOM"] }
+        {
+            t = strip($0)
+            if (depth == 0 && t ~ /,$/) { acc = acc t " "; next }
+            if (depth == 0 && t != "" && t != "{" && t ~ /\{$/ && t !~ /^\(/ && t !~ /^@/) {
+                a = acc t; acc = ""; sub(/[ \t]*\{$/, "", a)
+                n = split(a, p, /[ \t,]+/); cnt = 0; mine = 0
+                for (i = 1; i <= n; i++) {
+                    d = p[i]; sub(/^[A-Za-z]+:\/\//, "", d); sub(/\/.*$/, "", d); sub(/:[0-9]+$/, "", d)
+                    if (d != "") cnt++
+                    if (d == want) mine = 1
+                }
+                if (mine) { blocks++; inside = 1; if (cnt > 1) multi = 1 }
+            } else if (inside && t ~ /^reverse_proxy([ \t]|$)/) {
+                np++; k = split(t, q, /[ \t]+/)
+                if (depth == 1 && k == 3 && q[3] == "{" && q[2] ~ /^https?:\/\/[^{}]+$/) { pl = NR; url = q[2]; inproxy = 1 } else odd = 1
+            } else if (inproxy && depth == 2 && t ~ /^header_up[ \t]+Host([ \t]|$)/) {
+                nh++; k = split(t, q, /[ \t]+/)
+                if (k == 3) { hl = NR; host = q[3] } else odd = 1
+            }
+            c = t; o = gsub(/\{/, "{", c); e = gsub(/\}/, "}", c); depth += o - e
+            if (depth < 2) inproxy = 0
+            if (depth <= 0) { depth = 0; inside = 0 }
+        }
+        END {
+            if (!blocks) print "ERR\tnone"
+            else if (blocks > 1) print "ERR\tdup"
+            else if (multi) print "ERR\tmulti"
+            else if (odd || np != 1 || nh != 1) print "ERR\tedited"
+            else print "OK\t" pl "\t" hl "\t" url "\t" host
+        }
+    ' "$1"
+}
+
+# caddy_locate_text <reason>: caddy_site_locate's reason in words
+caddy_locate_text() {
+    case "$1" in
+        none) echo "不在 Caddyfile 中" ;;
+        dup) echo "在 Caddyfile 中出现了多次" ;;
+        multi) echo "与其他域名共用一个站点块 (手动编写)" ;;
+        *) echo "的站点块不是向导生成的格式 (手动修改过)" ;;
+    esac
+}
+
+# caddy_site_retarget <Caddyfile> <domain> <url>: the file with only that domain's
+# reverse_proxy target and Host header changed, on stdout
+caddy_site_retarget() {
+    local ok pl hl url host
+    IFS=$'\t' read -r ok pl hl url host <<< "$(caddy_site_locate "$1" "$2")"
+    [[ "$ok" == "OK" ]] || return 1
+    PL="$pl" HL="$hl" OLDU="$url" NEWU="$3" OLDH="$host" NEWH="${3#*://}" awk '
+        function put(re, old, new,   p) {
+            match($0, re); p = RSTART + RLENGTH
+            print substr($0, 1, p - 1) new substr($0, p + length(old))
+        }
+        BEGIN { pl = ENVIRON["PL"] + 0; hl = ENVIRON["HL"] + 0 }
+        NR == pl { put("reverse_proxy[ \t]+", ENVIRON["OLDU"], ENVIRON["NEWU"]); next }
+        NR == hl { put("header_up[ \t]+Host[ \t]+", ENVIRON["OLDH"], ENVIRON["NEWH"]); next }
+        { print }
+    ' "$1"
+}
+
+# caddy_reload_checked: load the new Caddyfile without dropping connections
+caddy_reload_checked() {
+    local out
+    if [[ x"${release}" == x"alpine" ]] || ! systemctl reload caddy >/dev/null 2>&1; then
+        if ! out=$(caddy_with_env caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile --force 2>&1); then
+            printf '%s\n' "$out" | tail -n 5 | caddy_mask
+            return 1
+        fi
+    fi
+    sleep 1
+    caddy_is_active
+}
+
+# caddy_apply_targets: stdin rows "domain<TAB>url". Checks a changed copy with caddy
+# validate, backs the Caddyfile up, swaps the copy in and reloads; any failure puts
+# the old file back. A stopped Caddy is not started. Sets CADDY_LAST_BACKUP (so do
+# not call it in a pipe).
+caddy_apply_targets() {
+    local cf=/etc/caddy/Caddyfile orig cand dom url
+    CADDY_LAST_BACKUP=""
+    command -v caddy >/dev/null 2>&1 || { echo -e "${red}没有找到 caddy，未做任何更改。${plain}"; return 1; }
+    orig=$(mktemp /etc/caddy/.Caddyfile.fnode.XXXXXX) || return 1
+    cand=$(mktemp /etc/caddy/.Caddyfile.fnode.XXXXXX) || { rm -f "$orig"; return 1; }
+    cat "$cf" > "$orig" && cat "$cf" > "$cand" || { rm -f "$orig" "$cand"; return 1; }
+    while IFS=$'\t' read -r dom url; do
+        [[ -n "$dom" ]] || continue
+        if ! caddy_site_retarget "$cand" "$dom" "$url" > "${cand}.new" || ! cat "${cand}.new" > "$cand"; then
+            rm -f "$orig" "$cand" "${cand}.new"
+            echo -e "${red}无法修改 ${dom} 的站点块，未做任何更改。${plain}"
+            return 1
+        fi
+    done
+    rm -f "${cand}.new"
+    if ! caddy_validate "$cand"; then
+        rm -f "$orig" "$cand"
+        echo -e "${red}新的 Caddyfile 校验失败 (caddy validate)，未做任何更改。${plain}"
+        return 1
+    fi
+    if ! cmp -s "$cf" "$orig"; then
+        rm -f "$orig" "$cand"
+        echo -e "${red}Caddyfile 刚被其他程序修改，未做任何更改，请重试。${plain}"
+        return 1
+    fi
+    CADDY_LAST_BACKUP="${cf}.bak-$(date +%Y%m%d-%H%M%S)"
+    if ! mv -f "$orig" "$CADDY_LAST_BACKUP" || ! cat "$cand" > "$cf"; then
+        cat "$CADDY_LAST_BACKUP" > "$cf"
+        rm -f "$cand"
+        echo -e "${red}无法写入 ${cf}，已恢复原配置。${plain}"
+        return 1
+    fi
+    rm -f "$cand"
+    if ! caddy_is_active; then
+        echo -e "${yellow}Caddy 服务没有运行，新目标在下次启动时生效。${plain}"
+        return 0
+    fi
+    if caddy_reload_checked; then return 0; fi
+    echo -e "${red}Caddy 重载失败，正在恢复原 Caddyfile ...${plain}"
+    if cat "$CADDY_LAST_BACKUP" > "$cf"; then rm -f "$CADDY_LAST_BACKUP"; CADDY_LAST_BACKUP=""; fi
+    if caddy_reload_checked >/dev/null 2>&1 || caddy_restart_checked 9>&-; then
+        echo -e "${yellow}已恢复原 Caddyfile，Caddy 使用原配置运行。${plain}"
+    else
+        echo -e "${red}已恢复原 Caddyfile，但 Caddy 没有正常运行，请检查服务。${plain}"
+    fi
+    return 1
+}
+
+# simpage_say <colour> <text>: print a sync result and keep it for the log
+simpage_say() {
+    printf '%b%s%b\n' "$1" "$2" "$plain"
+    SIMPAGE_LOG_NEW+="$(date '+%F %T') $2"$'\n'
+}
+
+simpage_log_save() {
+    [[ -n "$SIMPAGE_LOG_NEW" ]] || return 0
+    { [[ ! -f "$SIMPAGE_LOG" ]] || tail -n 200 "$SIMPAGE_LOG"; printf '%s' "$SIMPAGE_LOG_NEW"; } | tail -n 200 | simpage_write "$SIMPAGE_LOG"
+}
+
+# simpage_sync: compare the tracked domains with Sim Page and update the ones whose
+# site moved. Only a complete, live, non-empty list may change anything.
+simpage_sync() {
+    local rc
+    # cron has a short PATH
+    PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    SIMPAGE_LOG_NEW=""
+    simpage_lock || return 1
+    simpage_sync_run; rc=$?
+    simpage_log_save
+    simpage_unlock
+    return $rc
+}
+
+simpage_sync_run() {
+    local cf=/etc/caddy/Caddyfile dom mode id old ok why host cur want key line
+    local changes="" rows="" removed="" n_change=0 n_warn=0
+    local -a pending=()
+    local -A byid=() pick=()
+    if [[ ! -s "$SIMPAGE_SITES" ]]; then
+        echo -e "${yellow}没有由 Sim Page 管理的域名，无需同步 (选择站点: FNode caddy-host)。${plain}"
+        return 0
+    fi
+    if [[ ! -f "$cf" ]]; then
+        simpage_say "$red" "没有找到 ${cf}，未做任何更改"
+        return 1
+    fi
+    if ! simpage_fetch; then
+        simpage_say "$red" "同步失败，未做任何更改: ${SIMPAGE_ERR}"
+        return 1
+    fi
+    if [[ "$SIMPAGE_SKIPPED" != "0" ]]; then simpage_say "$yellow" "已忽略 Sim Page 返回的 ${SIMPAGE_SKIPPED} 个无效站点"; fi
+    while IFS=$'\t' read -r id want why; do byid[$id]="$want"; done <<< "$SIMPAGE_HOSTS"
+
+    while IFS=$'\t' read -r dom mode id old; do
+        [[ -n "$dom" && ( "$id" == "-" || "$id" =~ ^[a-z0-9][a-z0-9-]*$ ) ]] || continue
+        line="${dom}"$'\t'"${mode}"$'\t'"${id}"$'\t'"${old}"$'\n'
+        IFS=$'\t' read -r ok why key cur host <<< "$(caddy_site_locate "$cf" "$dom")"
+        if [[ "$ok" != "OK" ]]; then
+            if [[ "$why" == "none" ]]; then
+                simpage_say "$yellow" "${dom} 已不在 Caddyfile 中，不再跟踪"
+                removed+="${dom}"$'\t'"-"$'\n'
+            else
+                simpage_say "$yellow" "${dom} $(caddy_locate_text "$why")，跳过"
+                n_warn=$((n_warn + 1))
+            fi
+            continue
+        fi
+        want=""
+        [[ "$id" == "-" ]] || want="${byid[$id]:-}"
+        if [[ "$host" != "${cur#*://}" || ( "$cur" != "$old" && ( -z "$want" || "$cur" != "$want" ) ) ]]; then
+            simpage_say "$yellow" "${dom} 的目标被手动修改过 (${cur})，跳过 (重新选择: FNode caddy-host ${dom})"
+            n_warn=$((n_warn + 1))
+            continue
+        fi
+        if [[ -z "$want" ]]; then
+            if [[ "$mode" != "random" ]]; then
+                simpage_say "$yellow" "${dom} 的站点 ${id} 已在 Sim Page 停用或删除，保留当前目标 ${cur} (更换: FNode caddy-host ${dom})"
+                n_warn=$((n_warn + 1))
+                continue
+            fi
+            if [[ "$SIMPAGE_SKIPPED" != "0" ]]; then
+                simpage_say "$yellow" "${dom} 的站点 ${id} 不在有效列表中，但列表含无效站点，保留当前目标 ${cur}"
+                n_warn=$((n_warn + 1))
+                continue
+            fi
+            # domains that shared a site keep sharing one
+            key="${id}|${old}"
+            if [[ -z "${pick[$key]:-}" ]]; then
+                pick[$key]=$(awk -F '\t' -v u="$old" '$2 == u { print $1; exit }' <<< "$SIMPAGE_HOSTS")
+                if [[ -z "${pick[$key]}" ]]; then
+                    caddy_pick_random_proxy
+                    pick[$key]="$proxy_site_id"
+                fi
+            fi
+            id="${pick[$key]}"
+            want="${byid[$id]}"
+        fi
+        if [[ "$cur" != "$want" ]]; then
+            changes+="${dom}"$'\t'"${want}"$'\n'
+            n_change=$((n_change + 1))
+            pending+=("${dom}: ${cur} → ${want} [${id}]")
+        fi
+        line="${dom}"$'\t'"${mode}"$'\t'"${id}"$'\t'"${want}"$'\n'
+        rows+="$line"
+    done < "$SIMPAGE_SITES"
+
+    if [[ -n "$changes" ]]; then
+        if ! caddy_apply_targets <<< "$changes"; then
+            simpage_say "$red" "更新失败，保留原目标: ${pending[*]}"
+            return 1
+        fi
+        for line in "${pending[@]}"; do simpage_say "$green" "已更新 ${line}"; done
+    fi
+    if [[ -n "${rows}${removed}" ]] && ! printf '%s' "${rows}${removed}" | simpage_sites_put merge; then
+        simpage_say "$red" "无法写入 ${SIMPAGE_SITES}"
+        return 1
+    fi
+    simpage_say "$green" "同步完成: 更新 ${n_change} 个域名，警告 ${n_warn} 个"
+}
+
+# simpage_auto <on|off|status>: the opt-in job that runs `FNode simpage sync` every 15
+# minutes (same places as the log cleanup job)
+simpage_auto() {
+    local cron=/etc/cron.d/FNode-simpage-sync periodic=/etc/periodic/15min/fnode-simpage-sync
+    local cmd="/usr/bin/FNode simpage sync >/dev/null 2>&1" at="$((RANDOM % 15))-59/15 * * * *"
+    case "$1" in
+        on)
+            if [[ -z "$(simpage_conf_get SIMPAGE_TOKEN)" ]]; then
+                echo -e "${red}尚未连接 Sim Page，请先运行: FNode simpage set${plain}"
+                return 1
+            fi
+            simpage_auto off >/dev/null
+            # the random minute spreads the nodes; busybox crond does not read /etc/cron.d
+            if [[ x"${release}" == x"alpine" && -d /etc/periodic/15min ]] || [[ ! -d /etc/cron.d && -d /etc/periodic/15min ]]; then
+                printf '#!/bin/sh\n%s\n' "$cmd" > "$periodic" && chmod +x "$periodic" || return 1
+            elif [[ -d /etc/cron.d ]]; then
+                printf '# Follow the camouflage hosts of Sim Page every 15 minutes\n%s root %s\n' "$at" "$cmd" > "$cron" && chmod 644 "$cron" || return 1
+            else
+                (crontab -l 2>/dev/null; echo "${at} ${cmd}") | crontab - 2>/dev/null || { echo -e "${red}无法写入 crontab。${plain}"; return 1; }
+            fi
+            echo -e "${green}已启用自动同步 (每 15 分钟)。${plain}"
+            # cron or crond; busybox pgrep -x does not match a program started by its path
+            if ! pgrep cron >/dev/null 2>&1; then
+                echo -e "${yellow}没有看到 cron 服务在运行，自动同步要等它启动后才会执行。${plain}"
+            fi
+            ;;
+        off)
+            rm -f "$cron" "$periodic"
+            if crontab -l 2>/dev/null | grep -q "FNode simpage sync"; then
+                (crontab -l 2>/dev/null | grep -v "FNode simpage sync") | crontab - 2>/dev/null
+            fi
+            echo -e "${green}已关闭自动同步。${plain}"
+            ;;
+        status|"")
+            if [[ -f "$cron" || -f "$periodic" ]] || crontab -l 2>/dev/null | grep -q "FNode simpage sync"; then
+                echo -e "自动同步: ${green}已启用 (每 15 分钟)${plain}"
+            else
+                echo -e "自动同步: ${yellow}未启用${plain} (启用: FNode simpage auto on)"
+            fi
+            ;;
+        *) echo "用法: FNode simpage auto on|off|status"; return 1 ;;
+    esac
+}
+
+# simpage_set [--url 地址] [--token-file 文件|-] [--no-check]: connect. Scripts use the
+# options or SIMPAGE_URL with SIMPAGE_TOKEN / SIMPAGE_TOKEN_FILE; what is missing is asked.
+# Nothing is saved unless Sim Page accepts the token (--no-check skips that call).
+simpage_set() {
+    local url="${SIMPAGE_URL:-}" token="${SIMPAGE_TOKEN:-}" file="${SIMPAGE_TOKEN_FILE:-}" check=1 old_url old_token rc
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --url) url="$2"; shift; shift ;;
+            --token-file) file="$2"; token=""; shift; shift ;;
+            --no-check) check=""; shift ;;
+            --token|--token=*)
+                echo -e "${red}不支持在命令行写 Token (会出现在进程列表和历史记录中)。请用 SIMPAGE_TOKEN 环境变量或 --token-file 文件 (- 表示标准输入)。${plain}"
+                return 1 ;;
+            *) echo -e "${red}未知参数。${plain}用法: FNode simpage set [--url https://地址] [--token-file 文件|-] [--no-check]"; return 1 ;;
+        esac
+    done
+    old_url=$(simpage_conf_get SIMPAGE_URL); old_token=$(simpage_conf_get SIMPAGE_TOKEN)
+    if [[ -z "$url" ]]; then
+        read -rp "Sim Page 管理页地址 (例如 https://sim.example.com)${old_url:+ [默认: ${old_url}]}: " url
+        url="${url:-$old_url}"
+    fi
+    url=$(simpage_check_url "$url") || return 1
+    if [[ -z "$token" && -n "$file" ]]; then
+        if [[ "$file" == "-" ]]; then
+            IFS= read -r token
+        elif [[ -r "$file" ]]; then
+            IFS= read -r token < "$file"
+        else
+            printf "${red}无法读取 Token 文件: %s${plain}\n" "$file"
+            return 1
+        fi
+    elif [[ -z "$token" ]]; then
+        caddy_read_secret "请输入 Sim Page 只读 API Token (simp_ 开头，显示前5位+****+后5位)${old_token:+ [直接回车使用已保存的 Token]}:"
+        token="${CADDY_SECRET:-$old_token}"
+        CADDY_SECRET=""
+    fi
+    token=$(caddy_clean_token "$token")
+    if ! simpage_valid_token "$token"; then
+        echo -e "${red}Token 格式不对: 应为 simp_ 加 49 位字母数字 (共 54 位)，现在是 ${#token} 位。没有保存任何更改。${plain}"
+        return 1
+    fi
+    if [[ -n "$check" ]]; then
+        echo -e "正在连接 ${url} ..."
+        simpage_take "$url" "$(simpage_request "$url" "$token")"; rc=$?
+        if [[ $rc -eq 1 ]]; then
+            printf "${red}连接失败，没有保存: %s${plain}\n" "$SIMPAGE_ERR"
+            return 1
+        fi
+    fi
+    if ! printf 'SIMPAGE_URL=%s\nSIMPAGE_TOKEN=%s\n' "$url" "$token" | simpage_write "$SIMPAGE_CONF"; then
+        echo -e "${red}无法写入 ${SIMPAGE_CONF}。${plain}"
+        return 1
+    fi
+    SIMPAGE_LOADED=""
+    echo -e "${green}已连接 Sim Page: ${url}  Token: $(caddy_mask_token "$token") (保存在 ${SIMPAGE_CONF}，仅 root 可读)${plain}"
+    if [[ -z "$check" ]]; then
+        echo -e "${yellow}没有测试连接，可运行: FNode simpage test${plain}"
+    elif [[ $rc -eq 2 ]]; then
+        echo -e "${yellow}${SIMPAGE_ERR}${plain}"
+    else
+        echo -e "可用的伪装站点:"
+        simpage_print_hosts
+    fi
+    if [[ -t 0 ]] && [[ "$(simpage_auto status)" == *未启用* ]]; then
+        read -rp "是否每 15 分钟自动同步站点网址? [y/N]: " rc
+        if [[ "$rc" == [Yy] ]]; then simpage_auto on; else echo -e "以后可用 FNode simpage auto on 启用。"; fi
+    fi
+    return 0
+}
+
+# simpage_test: ask Sim Page now and show the list; changes nothing in Caddy
+simpage_test() {
+    local rc
+    simpage_fetch; rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo -e "${green}连接正常，可用的伪装站点:${plain}"
+        simpage_print_hosts
+        if [[ "$SIMPAGE_SKIPPED" != "0" ]]; then echo -e "${yellow}已忽略 ${SIMPAGE_SKIPPED} 个无效站点。${plain}"; fi
+        return 0
+    fi
+    if [[ $rc -eq 2 ]]; then
+        printf "${yellow}连接正常，但%s${plain}\n" "$SIMPAGE_ERR"
+        return 0
+    fi
+    printf "${red}%s${plain}\n" "$SIMPAGE_ERR"
+    return 1
+}
+
+# simpage_show: the saved connection, tracked domains and last sync, without a request
+simpage_show() {
+    local url token dom mode id old
+    url=$(simpage_conf_get SIMPAGE_URL); token=$(simpage_conf_get SIMPAGE_TOKEN)
+    if [[ -n "$url" && -n "$token" ]]; then
+        printf 'Sim Page:  %s\nToken:     %s\n' "$url" "$(caddy_mask_token "$token")"
+        printf '上次列表:  %s 个站点 %s\n' "$(simpage_cache_rows "$url" | wc -l | tr -d ' ')" "$([[ ! -f "$SIMPAGE_CACHE" ]] || date -r "$SIMPAGE_CACHE" '+(%F %T)' 2>/dev/null)"
+    else
+        echo -e "Sim Page:  ${yellow}未连接${plain} (连接: FNode simpage set)"
+    fi
+    simpage_auto status
+    echo "由 Sim Page 管理的域名:"
+    if [[ -s "$SIMPAGE_SITES" ]]; then
+        while IFS=$'\t' read -r dom mode id old; do
+            if [[ "$mode" == "random" ]]; then mode="随机/自动"; else mode="指定站点"; fi
+            printf '  - %s  %s  [%s]  %s\n' "$dom" "$mode" "$id" "$old"
+        done < "$SIMPAGE_SITES"
+    else
+        echo "  (无)"
+    fi
+    if [[ -s "$SIMPAGE_LOG" ]]; then echo "最近同步记录:"; tail -n 5 "$SIMPAGE_LOG" | sed 's/^/  /'; fi
+}
+
+# simpage_remove [--yes]: forget the address and token and stop the job. The domains
+# keep their current targets and records, so connecting again picks up from there.
+simpage_remove() {
+    local go
+    if [[ "$1" != "--yes" && "$1" != "-y" ]]; then
+        read -rp "确定要删除 Sim Page 地址和 Token 吗? [y/N]: " go
+        [[ "$go" == [Yy] ]] || { echo "已取消。"; return 1; }
+    fi
+    simpage_auto off
+    rm -f "$SIMPAGE_CONF" "$SIMPAGE_CACHE"
+    SIMPAGE_LOADED=""; SIMPAGE_HOSTS=""
+    echo -e "${green}已删除 Sim Page 连接。各域名的伪装目标保持不变。${plain}"
+}
+
+# FNode simpage <子命令>
+simpage_run() {
+    case "$1" in
+        set|connect) simpage_set "${@:2}" ;;
+        show|status|"") simpage_show ;;
+        test|hosts|list) simpage_test ;;
+        remove|disconnect) simpage_remove "$2" ;;
+        sync) simpage_sync ;;
+        auto) simpage_auto "$2" ;;
+        *) echo "用法: FNode simpage set|show|test|sync|auto on|auto off|remove"; return 1 ;;
+    esac
+}
+
+simpage_menu() {
+    local c
+    echo -e "
+  ${green}Sim Page 伪装站点 (从 Sim Page 读取可用站点，并跟随网址变化)${plain}
+  ${green}1.${plain} 连接 / 修改地址和 Token
+  ${green}2.${plain} 查看连接、域名与同步记录
+  ${green}3.${plain} 测试连接并列出站点
+  ${green}4.${plain} 更换某个域名的伪装站点
+  ${green}5.${plain} 立即同步
+  ${green}6.${plain} 启用自动同步 (每 15 分钟)
+  ${green}7.${plain} 关闭自动同步
+  ${green}8.${plain} 删除连接
+  ${green}0.${plain} 返回
+"
+    read -rp "请输入选择 [0-8]: " c
+    case "$c" in
+        1) simpage_set ;;
+        2) simpage_show ;;
+        3) simpage_test ;;
+        4) caddy_host 0 ;;
+        5) simpage_sync ;;
+        6) simpage_auto on ;;
+        7) simpage_auto off ;;
+        8) simpage_remove ;;
+        0) ;;
+        *) echo -e "${red}请输入正确的数字 [0-8]${plain}" ;;
+    esac
+    before_show_menu
+}
+# ---- end sim page helpers ----
+
 # ---- caddy proxy target helpers (camouflage site menu) ----
+# 内置站点: 没有连接 Sim Page、也没有上次列表时使用
 CADDY_PROXY_NEWS="https://simulate-news.316293.xyz"
 CADDY_PROXY_HUB="https://simulate-hub.316293.xyz"
 
 # 0 或 1 (随机选 news / hub)；单独成函数，测试里可以替换
 caddy_rand2() { echo $((RANDOM % 2)); }
+# 0 到 n-1 (随机选 Sim Page 站点)
+caddy_rand_n() { echo $((RANDOM % $1)); }
 
-# 随机选择 news / hub，结果写入 proxy_dest 与 proxy_pick_name
+# 随机选择一个站点 (有 Sim Page 列表时从列表选，否则 news / hub)，
+# 结果写入 proxy_dest、proxy_pick_name、proxy_mode、proxy_site_id
 caddy_pick_random_proxy() {
-    if [[ "$(caddy_rand2)" == "0" ]]; then
+    local n
+    proxy_mode="random"; proxy_site_id="-"
+    if [[ -n "${SIMPAGE_HOSTS:-}" ]]; then
+        n=$(printf '%s\n' "$SIMPAGE_HOSTS" | wc -l)
+        n=$(($(caddy_rand_n "$n") + 1))
+        IFS=$'\t' read -r proxy_site_id proxy_dest proxy_pick_name <<< "$(printf '%s\n' "$SIMPAGE_HOSTS" | sed -n "${n}p")"
+    elif [[ "$(caddy_rand2)" == "0" ]]; then
         proxy_dest="$CADDY_PROXY_NEWS"; proxy_pick_name="simulate-news"
     else
         proxy_dest="$CADDY_PROXY_HUB"; proxy_pick_name="simulate-hub"
     fi
+}
+
+caddy_say_random_pick() {
+    printf "${green}已随机选择伪装目标: %s (%s)${plain}\n" "$proxy_pick_name" "$proxy_dest"
 }
 
 # 规范化并校验自定义目标网址：缺少协议时补 https://，去掉末尾 /，
@@ -1664,59 +2654,179 @@ caddy_normalize_proxy_dest() {
     printf '%s' "$u"
 }
 
-# 选择反向代理伪装目标网站，结果写入 proxy_dest。
-# 非交互: 环境变量 CADDY_PROXY_DEST = 网址 / news / hub / random；未设置则在 news、hub 中随机。
-# 交互: 菜单 1) news 2) hub 3) 自定义，直接回车 = 随机。
+# caddy_pick_site_id <id>: 从已读取的 Sim Page 列表中按 id 选择
+caddy_pick_site_id() {
+    local id url title
+    while IFS=$'\t' read -r id url title; do
+        if [[ -n "$id" && "$id" == "$1" ]]; then
+            proxy_mode="site"; proxy_site_id="$id"; proxy_dest="$url"; proxy_pick_name="$title"
+            return 0
+        fi
+    done <<< "${SIMPAGE_HOSTS:-}"
+    return 1
+}
+
+# caddy_resolve_proxy_choice <网址|news|hub|random|站点id>: 非交互选择
+caddy_resolve_proxy_choice() {
+    case "$1" in
+        news) proxy_dest="$CADDY_PROXY_NEWS"; return 0 ;;
+        hub) proxy_dest="$CADDY_PROXY_HUB"; return 0 ;;
+        random)
+            simpage_load_hosts
+            caddy_pick_random_proxy
+            caddy_say_random_pick
+            return 0
+            ;;
+    esac
+    # 没有点也没有协议的词是 Sim Page 站点 id，不是网址
+    if simpage_valid_id "$1"; then
+        simpage_load_hosts
+        if caddy_pick_site_id "$1"; then return 0; fi
+        echo -e "${red}Sim Page 列表中没有站点 id: ${1} (如果是主机名，请写完整网址，例如 http://${1})${plain}"
+        if [[ -n "${SIMPAGE_HOSTS:-}" ]]; then echo "可用的站点:"; simpage_print_hosts; fi
+        return 1
+    fi
+    if ! proxy_dest=$(caddy_normalize_proxy_dest "$1"); then
+        proxy_dest=""
+        printf "${red}伪装目标不是有效的网址: %s${plain}\n" "$1"
+        return 1
+    fi
+}
+
+# 选择反向代理伪装目标网站，结果写入:
+#   proxy_dest     网址
+#   proxy_mode     site (指定 Sim Page 站点) / random (随机，站点停用时自动更换) / custom (固定网址，不跟踪)
+#   proxy_site_id  Sim Page 站点 id，没有则为 -
+# 非交互: 环境变量 CADDY_PROXY_DEST = 网址 / news / hub / random / Sim Page 站点 id。
+# 交互: 连接了 Sim Page 时列出它的全部站点，否则 news / hub；另有自定义，直接回车 = 随机。
 caddy_choose_proxy_dest() {
-    local choice custom norm
-    proxy_dest=""; proxy_pick_name=""
+    local choice custom norm i id url title random_text prompt
+    local -a ids=()
+    proxy_dest=""; proxy_pick_name=""; proxy_mode="custom"; proxy_site_id="-"
     if [[ -n "${CADDY_PROXY_DEST:-}" ]]; then
-        case "$CADDY_PROXY_DEST" in
-            news) proxy_dest="$CADDY_PROXY_NEWS" ;;
-            hub) proxy_dest="$CADDY_PROXY_HUB" ;;
-            random) caddy_pick_random_proxy; echo -e "${green}已随机选择伪装目标: ${proxy_pick_name} (${proxy_dest})${plain}"; return 0 ;;
-            *)
-                if ! proxy_dest=$(caddy_normalize_proxy_dest "$CADDY_PROXY_DEST"); then
-                    proxy_dest=""
-                    echo -e "${red}CADDY_PROXY_DEST 不是有效的网址: ${CADDY_PROXY_DEST}${plain}"
-                    return 1
-                fi
-                ;;
-        esac
-        return 0
+        caddy_resolve_proxy_choice "$CADDY_PROXY_DEST"
+        return
     fi
 
-    echo -e "请选择反向代理伪装目标网站:"
-    echo -e "  1) simulate-news  (${CADDY_PROXY_NEWS})"
-    echo -e "  2) simulate-hub   (${CADDY_PROXY_HUB})"
-    echo -e "  3) 自定义"
-    echo -e "  直接回车 = 在 simulate-news / simulate-hub 中随机选一个"
+    simpage_load_hosts
+    if [[ -n "${SIMPAGE_HOSTS:-}" ]]; then
+        echo -e "请选择反向代理伪装目标网站 (来自 Sim Page):"
+        while IFS=$'\t' read -r id url title; do
+            ids+=("$id")
+            printf '  %s) %s  (%s)  [%s]\n' "${#ids[@]}" "$title" "$url" "$id"
+        done <<< "$SIMPAGE_HOSTS"
+        random_text="在以上站点中随机选一个 (该站点停用时，同步会自动换一个)"
+        prompt="请选择 [1-$((${#ids[@]} + 1))，直接回车 = 随机]: "
+    else
+        ids=(news hub)
+        echo -e "请选择反向代理伪装目标网站:"
+        echo -e "  1) simulate-news  (${CADDY_PROXY_NEWS})"
+        echo -e "  2) simulate-hub   (${CADDY_PROXY_HUB})"
+        random_text="在 simulate-news / simulate-hub 中随机选一个"
+        prompt="请选择 [1/2/3，直接回车 = 在 news / hub 中随机]: "
+    fi
+    custom=$((${#ids[@]} + 1))
+    echo -e "  ${custom}) 自定义"
+    echo -e "  直接回车 = ${random_text}"
     while true; do
-        if ! read -rp "请选择 [1/2/3，直接回车 = 在 news / hub 中随机]: " choice; then choice=""; fi
-        case "$choice" in
-            1) proxy_dest="$CADDY_PROXY_NEWS"; return 0 ;;
-            2) proxy_dest="$CADDY_PROXY_HUB"; return 0 ;;
-            3)
-                while true; do
-                    if ! read -rp "请输入伪装目标网址 (例如 https://example.com): " custom; then
-                        echo -e "${red}未读取到输入，已中止。${plain}"
-                        return 1
-                    fi
-                    if norm=$(caddy_normalize_proxy_dest "$custom"); then
-                        proxy_dest="$norm"
-                        return 0
-                    fi
-                    echo -e "${red}网址无效 (需要 http(s)://域名[:端口]，不含路径/空格)，请重新输入。${plain}"
-                done
-                ;;
-            "")
-                caddy_pick_random_proxy
-                echo -e "${green}已随机选择伪装目标: ${proxy_pick_name} (${proxy_dest})${plain}"
-                return 0
-                ;;
-            *) echo -e "${red}无效选择: ${choice}，请输入 1、2、3 或直接回车。${plain}" ;;
-        esac
+        if ! read -rp "$prompt" choice; then choice=""; fi
+        if [[ -z "$choice" ]]; then
+            caddy_pick_random_proxy
+            caddy_say_random_pick
+            return 0
+        fi
+        i=0
+        if [[ "$choice" =~ ^[0-9]{1,4}$ ]]; then i=$((10#$choice)); fi
+        if ((i == custom)); then
+            while true; do
+                if ! read -rp "请输入伪装目标网址 (例如 https://example.com): " choice; then
+                    echo -e "${red}未读取到输入，已中止。${plain}"
+                    return 1
+                fi
+                if norm=$(caddy_normalize_proxy_dest "$choice"); then
+                    proxy_dest="$norm"
+                    return 0
+                fi
+                echo -e "${red}网址无效 (需要 http(s)://域名[:端口]，不含路径/空格)，请重新输入。${plain}"
+            done
+        elif ((i >= 1 && i < custom)); then
+            choice="${ids[i - 1]}"
+            if [[ -n "${SIMPAGE_HOSTS:-}" ]]; then caddy_pick_site_id "$choice"; else caddy_resolve_proxy_choice "$choice"; fi
+            return
+        fi
+        printf "${red}无效选择: %s，请输入 1 到 %s 或直接回车。${plain}\n" "$choice" "$custom"
     done
+}
+
+# caddy_choose_for_domains <域名...>: 为每个域名选择目标 (多个域名时可以共用一个，也可以
+# 分别选择)，结果写入 plan_dest / plan_mode / plan_site，下标与参数顺序一致
+caddy_choose_for_domains() {
+    local d i=0 each=""
+    plan_dest=(); plan_mode=(); plan_site=()
+    SIMPAGE_LOADED=""
+    if [[ $# -gt 1 && -z "${CADDY_PROXY_DEST:-}" ]]; then
+        echo -e "共有 $# 个域名，伪装站点:"
+        echo -e "  1) 所有域名使用同一个 (默认)"
+        echo -e "  2) 为每个域名分别选择"
+        read -rp "请选择 [默认: 1]: " each || each=""
+    fi
+    for d in "$@"; do
+        if [[ $i -eq 0 || "$each" == "2" ]]; then
+            if [[ "$each" == "2" ]]; then printf "%b-- 域名 %s --%b\n" "$yellow" "$d" "$plain"; fi
+            caddy_choose_proxy_dest && [[ -n "$proxy_dest" ]] || return 1
+        fi
+        plan_dest[i]="$proxy_dest"; plan_mode[i]="$proxy_mode"; plan_site[i]="$proxy_site_id"
+        i=$((i + 1))
+    done
+}
+
+# 更换已配置域名的伪装目标，不重走向导，也不需要 Cloudflare Token:
+# 只改该域名的 reverse_proxy 目标与 Host 头，校验并重载 Caddy，失败自动恢复。
+# 用法: FNode caddy-host [域名] [网址|news|hub|random|站点id]
+caddy_host() {
+    local cf=/etc/caddy/Caddyfile dom="${2:-}" pick ok why hl cur host d target i=0
+    local CADDY_PROXY_DEST="${3:-${CADDY_PROXY_DEST:-}}"
+    local -a doms=()
+    if [[ ! -f "$cf" ]] || ! command -v caddy >/dev/null 2>&1; then
+        echo -e "${red}未找到 Caddy 或 ${cf}，请先运行 Caddy 向导 (菜单 18 / FNode caddy)。${plain}"
+        return 1
+    fi
+    if [[ -z "$dom" ]]; then
+        echo -e "Caddyfile 中的域名:"
+        while IFS=$'\t' read -r d target; do
+            [[ -n "$d" ]] || continue
+            i=$((i + 1)); doms+=("$d")
+            printf '  %s) %s  → %s\n' "$i" "$d" "$target"
+        done <<< "$(caddy_site_list "$cf")"
+        if [[ $i -eq 0 ]]; then echo -e "${yellow}Caddyfile 里没有站点。${plain}"; return 1; fi
+        read -rp "要更换哪个域名 (编号或域名，回车取消): " pick
+        if [[ -z "$pick" ]]; then echo "已取消，未做任何更改。"; return 1; fi
+        dom="$pick"
+        if [[ "$pick" =~ ^[0-9]{1,4}$ ]] && ((10#$pick >= 1 && 10#$pick <= i)); then dom="${doms[10#$pick - 1]}"; fi
+    fi
+    IFS=$'\t' read -r ok why hl cur host <<< "$(caddy_site_locate "$cf" "$dom")"
+    if [[ "$ok" != "OK" ]]; then
+        printf "${red}%s %s，未做任何更改。${plain}\n" "$dom" "$(caddy_locate_text "$why")"
+        return 1
+    fi
+    printf '%s 当前目标: %s\n' "$dom" "$cur"
+    SIMPAGE_LOADED=""
+    if ! caddy_choose_proxy_dest || [[ -z "$proxy_dest" ]]; then
+        echo -e "${red}未能确定伪装目标，未做任何更改。${plain}"
+        return 1
+    fi
+    simpage_lock || return 1
+    if [[ "$cur" == "$proxy_dest" && "$host" == "${proxy_dest#*://}" ]]; then
+        echo -e "${green}${dom} 已经在使用 ${proxy_dest}。${plain}"
+    elif caddy_apply_targets <<< "${dom}"$'\t'"${proxy_dest}"; then
+        echo -e "${green}已更换 ${dom}: ${cur} → ${proxy_dest}${plain} (旧配置备份: ${CADDY_LAST_BACKUP})"
+    else
+        simpage_unlock
+        return 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$dom" "$proxy_mode" "$proxy_site_id" "$proxy_dest" | simpage_sites_put merge ||
+        echo -e "${red}无法写入 ${SIMPAGE_SITES}，该域名不会自动同步。${plain}"
+    simpage_unlock
 }
 # ---- end caddy proxy target helpers ----
 
@@ -2025,7 +3135,7 @@ setup_caddy_reverse_proxy() {
         echo -e "${green}Token 格式检查通过 (长度 ${#cf_token})。${plain}"
     fi
 
-    if ! caddy_choose_proxy_dest || [ -z "$proxy_dest" ]; then
+    if ! caddy_choose_for_domains "${valid_domains[@]}"; then
         echo -e "${red}未能确定反向代理伪装目标网站，配置已中止。${plain}"
         if [[ $# == 0 ]]; then before_show_menu; fi
         return 1
@@ -2038,9 +3148,6 @@ setup_caddy_reverse_proxy() {
         return 1
     fi
 
-    # 提取目标网站的 Host (如 simulate-news.316293.xyz)
-    target_host=$(echo "$proxy_dest" | sed -e 's|^[^/]*//||' -e 's|/.*$||')
-
     mkdir -p /etc/caddy
     env_backup=""
     if [[ -f /etc/caddy/caddy.env ]]; then
@@ -2052,7 +3159,12 @@ setup_caddy_reverse_proxy() {
     chmod 600 /etc/caddy/caddy.env
 
     caddyfile_content=""
-    for dom in "${valid_domains[@]}"; do
+    site_rows=""
+    for i in "${!valid_domains[@]}"; do
+        dom="${valid_domains[i]}"
+        proxy_dest="${plan_dest[i]}"
+        target_host="${proxy_dest#*://}"   # 目标网站的 Host (如 simulate-news.316293.xyz)
+        site_rows+="${dom}"$'\t'"${plan_mode[i]}"$'\t'"${plan_site[i]}"$'\t'"${proxy_dest}"$'\n'
         caddyfile_content+="${dom} {
     encode gzip
 
@@ -2079,6 +3191,7 @@ setup_caddy_reverse_proxy() {
     done
 
     caddy_backup=""
+    caddy_write_mode=""
     keep_port=""
     if [[ -f "/etc/caddy/Caddyfile" ]]; then
         caddy_backup="/etc/caddy/Caddyfile.bak-$(date +%Y%m%d-%H%M%S)"
@@ -2130,6 +3243,12 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
         fi
     fi
 
+    # remember which Sim Page site each domain uses (FNode simpage sync); a rewritten
+    # Caddyfile holds only these domains, an appended one keeps the others
+    if ! printf '%s' "$site_rows" | simpage_sites_put "$([[ "$caddy_write_mode" == "2" ]] && echo merge || echo reset)"; then
+        echo -e "${yellow}无法写入 ${SIMPAGE_SITES}，这些域名不会自动同步。${plain}"
+    fi
+
     echo -e "${green}正在启动 Caddy 服务并申请证书...${plain}"
     if ! caddy_restart_checked; then
         [[ -n "$env_backup" ]] && rm -f "$env_backup"
@@ -2142,12 +3261,17 @@ ${caddyfile_content}" >> /etc/caddy/Caddyfile
     echo -e "${green}========================================${plain}"
     echo -e "${green}Caddy 多域名反向代理已成功配置！${plain}"
     echo -e "已配置域名列表:"
-    for dom in "${valid_domains[@]}"; do
+    for i in "${!valid_domains[@]}"; do
+        dom="${valid_domains[i]}"
         echo -e "  - 域名: ${dom}"
+        echo -e "    伪装反代目标: ${plan_dest[i]}"
         echo -e "    证书路径: /root/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${dom}/${dom}.crt"
         echo -e "    私钥路径: /root/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${dom}/${dom}.key"
     done
-    echo -e "伪装反代目标: ${proxy_dest}"
+    echo -e "更换某个域名的伪装站点: FNode caddy-host <域名>"
+    if [[ -s "$SIMPAGE_SITES" && -s "$SIMPAGE_CONF" ]] && [[ "$(simpage_auto status)" == *未启用* ]]; then
+        echo -e "${yellow}站点网址变化时自动跟随: FNode simpage auto on (目前未启用)${plain}"
+    fi
     echo -e "${green}现在你可以运行 FNode 生成配置，并在各节点中选择 'file' 模式自动对接对应域名的证书！${plain}"
     echo -e "${green}========================================${plain}"
     if [[ $# == 0 ]]; then
@@ -2874,9 +3998,14 @@ show_usage() {
     echo "FNode uninstall    - 卸载 FNode (--yes 跳过确认)"
     echo "FNode config show  - 查看生效配置与出站来源 (--node 标签 --summary)"
     echo "FNode config status - 查看面板地址、令牌(部分)与节点标签"
-    echo "FNode caddy        - 安装/配置 Caddy (支持 Cloudflare DNS 反代与证书；伪装站可选 simulate-news / simulate-hub / 自定义，回车随机；脚本用法: CADDY_PROXY_DEST=<网址|news|hub|random>)"
+    echo "FNode caddy        - 安装/配置 Caddy (支持 Cloudflare DNS 反代与证书；伪装站可选 simulate-news / simulate-hub / 自定义，连接 Sim Page 后列出它的全部站点；回车随机；脚本用法: CADDY_PROXY_DEST=<网址|news|hub|random|站点id>)"
+    echo "FNode caddy-host [域名] [网址|news|hub|random|站点id] - 更换已配置域名的伪装站点 (不重走向导，不需要 Cloudflare Token)"
+    echo "FNode simpage set  - 连接 Sim Page (脚本: SIMPAGE_URL 与 SIMPAGE_TOKEN 环境变量，或 --url 地址 --token-file 文件|-)"
+    echo "FNode simpage show|test|remove - 查看连接与域名 / 测试并列出站点 / 删除连接 (--yes 跳过确认)"
+    echo "FNode simpage sync - 按 Sim Page 更新已变化的伪装网址 (auto on|off|status: 每 15 分钟自动同步，默认关闭)"
     echo "FNode caddy-domains - 查看 Caddyfile 里的域名、反代目标和 Caddy 证书 (到期日/剩余天数/状态，只读，不改配置)"
     echo "FNode caddy-port   - 修改 Caddy HTTPS 端口 (默认 8443，用于 Reality dest，443 留给 FNode；可带端口参数: FNode caddy-port 8443)"
+    echo "FNode porthop      - Hysteria 2 端口跳跃转发 (add 10000-20000 [监听端口，默认 443]: 添加并在重启后自动恢复；show: 查看；apply: 重新应用)"
     echo "FNode ignore-panel-outbounds on|off|status - 落地机自救: 忽略面板同步的自定义出站 (改 config.json 并重启)"
     echo "FNode sni-split [on|off|status] - 443 SNI 分流 (nginx stream): AnyTLS 公网 443→本机 8444，网站(Caddy 8443)/Reality 共用 443 (--sni 域名 --anytls-port 8444 --reality 8445 --yes)"
     echo "FNode version      - 查看 FNode 版本"
@@ -2922,11 +4051,12 @@ show_menu() {
   ${green}21.${plain} 配置 Hysteria 2 多端口/跳跃 NAT 转发
   ${green}22.${plain} 配置 443 SNI 分流 (AnyTLS 443→8444，与网站/Reality 共用 443)
   ${green}23.${plain} 落地机自救: 忽略面板自定义出站
-  ${green}24.${plain} 退出脚本
+  ${green}24.${plain} Sim Page 伪装站点 (连接 / 更换域名站点 / 自动同步)
+  ${green}25.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-24]: " num
+    echo && read -rp "请输入选择 [0-25]: " num
 
     case "${num}" in
         0) config ;;
@@ -2953,8 +4083,9 @@ show_menu() {
         21) setup_hy2_port_hopping ;;
         22) sni_split_menu ;;
         23) check_install && ignore_panel_outbounds_menu ;;
-        24) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-24]${plain}" ;;
+        24) simpage_menu ;;
+        25) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-25]${plain}" ;;
     esac
 }
 
@@ -2986,11 +4117,13 @@ if [[ $# > 0 ]]; then
         "version") check_install 0 && show_FNode_version 0 ;;
         "caddy") setup_caddy_reverse_proxy 0 || exit 1 ;;
         "caddy-domains"|"caddy_domains"|"caddy-certs") caddy_domains 0 ;;
+        "caddy-host"|"caddy_host") caddy_host 0 "$2" "$3" || exit 1 ;;
+        "simpage"|"sim-page") simpage_run "${@:2}" || exit 1 ;;
         "caddy-port"|"caddy_port") set_caddy_port 0 "$2" ;;
         "ignore-panel-outbounds"|"ignore_panel_outbounds") check_install 0 && { ignore_panel_outbounds 0 "$2" || exit 1; } ;;
         "sni-split"|"sni_split") sni_split 0 "${@:2}" || exit 1 ;;
         "install_caddy") install_caddy 0 || exit 1 ;;
-        "porthop"|"port_hop"|"mport") setup_hy2_port_hopping ;;
+        "porthop"|"port_hop"|"mport") porthop_run "${@:2}" || exit 1 ;;
         "script-version"|"script_version") echo "${FNODE_SCRIPT_VERSION}" ;;
         "update_shell") update_shell 0 || exit 1 ;;
         *) show_usage
