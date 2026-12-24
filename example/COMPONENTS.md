@@ -121,7 +121,8 @@ To maximize UDP throughput, overcome ISP UDP rate throttling, and ensure rapid r
   "Hysteria2Config": {
     "UDPFragment": true,
     "UDPTimeout": "60s",
-    "BrutalDebug": false
+    "BrutalDebug": false,
+    "PortHopping": "10000-20000"
   },
   "CertConfig": {
     "CertMode": "file",
@@ -134,6 +135,7 @@ To maximize UDP throughput, overcome ISP UDP rate throttling, and ensure rapid r
 - **`UDPFragment`** (`*bool`): Controls whether sing-box enables UDP packet fragmentation (`listen.udp_fragment`). Defaults to `true` on Hysteria 2.
 - **`UDPTimeout`** (`string`): Sets custom UDP session NAT expiration timeout (e.g., `"60s"`, `"120s"`, `"5m"`).
 - **`BrutalDebug`** (`bool`): Enables verbose TCP/QUIC Brutal congestion control logging and diagnostic telemetry.
+- **`PortHopping`** (`string`, e.g. `"10000-20000"`): the client hop range of this node (the panel's `port` column, which Xboard does not send to the node). FNode checks the host for a NAT rule redirecting that UDP range to the node's `server_port` and adds it (iptables, or nftables when iptables is unusable) when it is missing; rules are re-added at every FNode start. Needs root. **`PortHoppingNoNAT`** (`bool`): only warn about a missing redirect, never change the firewall.
 - **Masquerade Flexibility**: Supports reverse proxy (`ProxyOptions`), local file serving (`FileOptions`), and custom HTML string responses (`StringOptions`).
 - **Multi-Port Port Hopping (`FNode.sh` Option 19)**:
   - FNode/sing-box listens on the single primary backend port (`server_port`, e.g. `443`).
