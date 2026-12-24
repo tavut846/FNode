@@ -60,6 +60,7 @@ Sim Page is the separate project that serves the camouflage sites. With a read-o
 | Command | What it does |
 |---|---|
 | `FNode simpage set` | Asks for the address and the token (hidden, shown as first 5 + `****` + last 5), tests them, then saves. A failed test saves nothing. Scripts: `SIMPAGE_URL=… SIMPAGE_TOKEN=… FNode simpage set`, or `--url URL --token-file FILE` (`-` = stdin; also `SIMPAGE_TOKEN_FILE`); `--no-check` skips the test. A token as an argument is refused. |
+| `install.sh … --simpage-url URL --simpage-token TOKEN` | The same connection made at the end of an install; the Xboard CustomNode plugin adds both to the copied command. Replaces a saved connection. When the test fails they are saved untested (check with `FNode simpage test`); wrong values are reported and skipped. The install never fails because of Sim Page. |
 | `FNode simpage show` | Address, masked token, tracked domains, last sync results. No request is made. |
 | `FNode simpage test` | Asks Sim Page now and lists the sites. |
 | `FNode simpage sync` | Updates the domains whose site moved (below). |

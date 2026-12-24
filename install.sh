@@ -30,6 +30,9 @@ Options:
                                tuic, anytls. Omit it to let FNode read the type from the panel (v2 API)
   --cert-mode MODE             none (default), http, dns, self or file
   --cert-domain DOMAIN         certificate domain for http/dns/self/file
+  --simpage-url URL            connect to Sim Page after the install (same as FNode simpage set);
+  --simpage-token TOKEN        address of its admin page and a read-only simp_ token. Needs both.
+                               A problem here is only reported: the install itself goes on
   --keep-config                leave an existing /etc/FNode/config.json untouched. By default its
                                Nodes block is replaced by the panel flags (a backup is kept)
   --force                      accepted for older dashboard commands; replacing is now the default
@@ -52,6 +55,8 @@ arg_node_id=""
 arg_type=""
 arg_cert_mode="none"
 arg_cert_domain=""
+arg_simpage_url=""
+arg_simpage_token=""
 arg_keep_config=false
 arg_yes=false
 arg_print=false
@@ -87,6 +92,10 @@ while [[ $# -gt 0 ]]; do
         --cert-mode=*) arg_cert_mode="${1#*=}"; shift ;;
         --cert-domain) need_value "$1" "$2"; arg_cert_domain="$2"; shift 2 ;;
         --cert-domain=*) arg_cert_domain="${1#*=}"; shift ;;
+        --simpage-url) need_value "$1" "$2"; arg_simpage_url="$2"; shift 2 ;;
+        --simpage-url=*) arg_simpage_url="${1#*=}"; shift ;;
+        --simpage-token) need_value "$1" "$2"; arg_simpage_token="$2"; shift 2 ;;
+        --simpage-token=*) arg_simpage_token="${1#*=}"; shift ;;
         --force) shift ;;
         --keep-config) arg_keep_config=true; shift ;;
         --existing) need_value "$1" "$2"; arg_existing="$2"; shift 2 ;;
@@ -830,6 +839,29 @@ start_service() {
     return 1
 }
 
+# connect_simpage: save the Sim Page address and token given by --simpage-url and
+# --simpage-token, through the management script that was just installed. Never fails
+# the install. The flags win over a saved connection, like the panel flags do: when
+# the test fails (Sim Page down, no jq) they are saved untested, so nothing has to be
+# typed on the node later. stdin is /dev/null: under curl | bash it is this script.
+connect_simpage() {
+    [[ -n "$arg_simpage_url" || -n "$arg_simpage_token" ]] || return 0
+    if [[ -z "$arg_simpage_url" || -z "$arg_simpage_token" ]]; then
+        echo -e "${yellow}--simpage-url 与 --simpage-token 需要同时提供，已跳过 Sim Page (both are needed, Sim Page skipped)${plain}"
+        return 0
+    fi
+    local cmd="/usr/bin/FNode"
+    if SIMPAGE_URL="$arg_simpage_url" SIMPAGE_TOKEN="$arg_simpage_token" "$cmd" simpage set </dev/null; then
+        return 0
+    fi
+    if SIMPAGE_URL="$arg_simpage_url" SIMPAGE_TOKEN="$arg_simpage_token" "$cmd" simpage set --no-check </dev/null >/dev/null 2>&1; then
+        echo -e "${yellow}Sim Page 测试未通过，地址和 Token 已保存 (saved without a successful test). 稍后运行 (check later): FNode simpage test${plain}"
+    else
+        echo -e "${yellow}Sim Page 未连接，FNode 安装不受影响 (Sim Page not connected, FNode itself is installed). 手动连接 (connect by hand): FNode simpage set${plain}"
+    fi
+    return 0
+}
+
 uninstall_FNode() {
     if [[ "$arg_yes" != true ]]; then
         if [ -t 0 ]; then
@@ -1117,8 +1149,11 @@ EOF
     echo "------------------------------------------"
     if [[ "$noninteractive" == true ]]; then
         start_service
-        return $?
+        local started_rc=$?
+        connect_simpage
+        return $started_rc
     fi
+    connect_simpage
     # 首次安装询问是否生成配置文件 (only with a terminal: piped stdin is the script itself)
     if [[ $first_install == true && -t 0 ]]; then
         read -rp "检测到你为第一次安装FNode,是否自动直接生成配置文件？(y/n): " if_generate
