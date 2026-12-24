@@ -9,8 +9,9 @@ import (
 	"testing"
 )
 
-// The existing wizard keeps today's behaviour: no port prompt, no global block.
-func TestCaddyWizardUnchanged(t *testing.T) {
+// The wizard never asks for the HTTPS port (that is FNode caddy-port): it only keeps
+// a custom port, or moves Caddy off a port that another program holds.
+func TestCaddyWizard_DoesNotAskForThePort(t *testing.T) {
 	raw, err := readScript(t, "FNode.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -22,10 +23,8 @@ func TestCaddyWizardUnchanged(t *testing.T) {
 		t.Fatal("functions not found")
 	}
 	wizard := src[a:b]
-	for _, bad := range []string{"https_port", "caddy_global", "caddy_set_https_port", "CADDY_HTTPS_PORT", "HTTPS 端口"} {
-		if strings.Contains(wizard, bad) {
-			t.Errorf("the Caddy wizard must not change (found %q)", bad)
-		}
+	if strings.Contains(wizard, "CADDY_HTTPS_PORT") || regexp.MustCompile(`read [^\n]*端口`).MatchString(wizard) {
+		t.Error("the Caddy wizard must not ask for the HTTPS port")
 	}
 }
 
