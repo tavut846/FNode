@@ -32,6 +32,7 @@ type fakeGitHub struct {
 	redirectOff bool
 	zip         []byte
 	srv         *httptest.Server
+	mgmt        []byte // FNode.sh served under /raw/ (nil: a stub)
 }
 
 func newFakeGitHub(t *testing.T, releases []fakeRelease) *fakeGitHub {
@@ -111,6 +112,10 @@ func (g *fakeGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		http.NotFound(w, r)
 	case strings.HasPrefix(r.URL.Path, "/raw/"):
+		if g.mgmt != nil {
+			_, _ = w.Write(g.mgmt)
+			return
+		}
 		_, _ = w.Write([]byte("#!/bin/sh\necho management script\n"))
 	default:
 		http.NotFound(w, r)

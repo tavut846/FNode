@@ -81,9 +81,9 @@ sing-box is the **proxy engine**. FNode manages it programmatically — it never
 ### Dependency
 ```
 github.com/sagernet/sing-box v1.15.0-alpha.13   (ALPHA; latest stable is v1.14.4)
-  → replaced by github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.2 (public repo, no GOPRIVATE needed;
+  → replaced by github.com/tavut846/FNode-sing v1.15.0-alpha.13-fnode.4 (public repo, no GOPRIVATE needed;
     upstream + Remove()/start-after-boot managers, Router.UpdateRules, Xboard UpdateUsers,
-    sniff override_destination, xhttp server transport; see docs/PROJECT_GUIDE.md)
+    sniff override_destination, xhttp server transport, Shadowsocks UDP user cache, UDP-over-TCP sniff fix; see docs/PROJECT_GUIDE.md)
 ```
 
 ### Core interface (`core/interface.go`)
